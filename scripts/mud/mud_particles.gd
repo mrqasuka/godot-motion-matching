@@ -7,6 +7,8 @@ const POOL_SIZE := 10
 
 var player: Player
 var ground_y := 0.055
+var emit_filter: Callable
+var ground_height_sampler: Callable
 
 var _spray_pool: Array[GPUParticles3D] = []
 var _drop_pool: Array[GPUParticles3D] = []
@@ -172,7 +174,10 @@ func _physics_process(dt: float) -> void:
 			var vel := player.character.velocity
 			var fwd := Vector3(vel.x, 0.0, vel.z).normalized() if Vector2(vel.x, vel.z).length_squared() > 0.01 else Vector3.BACK
 			var pos := player.character.global_position + fwd * 0.30
-			pos.y = ground_y + 0.02
+			if emit_filter.is_valid() and not bool(emit_filter.call(pos)):
+				return
+			var gy := float(ground_height_sampler.call(pos.x, pos.z)) if ground_height_sampler.is_valid() else 0.0
+			pos.y = gy + ground_y + 0.02
 			_trigger_burst(pos, 0.85, 1.85)
 	else:
 		_slide_timer = 0.0
@@ -181,14 +186,20 @@ func _physics_process(dt: float) -> void:
 func _on_foot_stamped(world_pos: Vector3, _side: int, _fwd: Vector2, strength: float) -> void:
 	if player == null:
 		return
+	if emit_filter.is_valid() and not bool(emit_filter.call(world_pos)):
+		return
 	var speed := player.character.speed_2d() * GaspCharacter.CM
 	var v_min := 0.55 + speed * 0.14
 	var v_max := 1.10 + speed * 0.26 * clampf(strength, 0.8, 1.3)
-	_trigger_burst(Vector3(world_pos.x, ground_y + 0.02, world_pos.z), v_min, v_max)
+	var gy := float(ground_height_sampler.call(world_pos.x, world_pos.z)) if ground_height_sampler.is_valid() else 0.0
+	_trigger_burst(Vector3(world_pos.x, gy + ground_y + 0.02, world_pos.z), v_min, v_max)
 
 
 func _on_slide_carved(world_pos: Vector3, _fwd: Vector2) -> void:
-	_trigger_burst(Vector3(world_pos.x, ground_y + 0.02, world_pos.z), 0.75, 1.70)
+	if emit_filter.is_valid() and not bool(emit_filter.call(world_pos)):
+		return
+	var gy := float(ground_height_sampler.call(world_pos.x, world_pos.z)) if ground_height_sampler.is_valid() else 0.0
+	_trigger_burst(Vector3(world_pos.x, gy + ground_y + 0.02, world_pos.z), 0.75, 1.70)
 
 
 func _on_foley_event(e: Dictionary) -> void:
@@ -197,7 +208,10 @@ func _on_foley_event(e: Dictionary) -> void:
 	var tag := String(e.get("tag", ""))
 	if tag.contains("Land") or tag.contains("Ragdoll"):
 		var pos := player.character.global_position
-		pos.y = ground_y + 0.025
+		if emit_filter.is_valid() and not bool(emit_filter.call(pos)):
+			return
+		var gy := float(ground_height_sampler.call(pos.x, pos.z)) if ground_height_sampler.is_valid() else 0.0
+		pos.y = gy + ground_y + 0.025
 		_trigger_burst(pos, 1.3, 2.7)
 
 

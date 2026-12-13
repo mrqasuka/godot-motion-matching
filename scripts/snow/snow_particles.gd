@@ -12,6 +12,9 @@ const CHUNK_SHADER := preload("res://shaders/snow/settled_snow_chunk.gdshader")
 
 var player: Player
 var snow_surface_y := 0.075
+var spawn_static_chunks := true
+var emit_filter: Callable
+var ground_height_sampler: Callable
 
 var _mist_pool: Array[GPUParticles3D] = []
 var _clod_pool: Array[GPUParticles3D] = []
@@ -187,15 +190,16 @@ func _setup_settled_chunks() -> void:
 	for i in MAX_CHUNKS:
 		mm.set_instance_transform(i, hidden)
 
-	for i in STATIC_CHUNKS:
-		var x := _rng.randf_range(-8.5, 8.5)
-		var z := _rng.randf_range(-14.0, 22.0)
-		var sx := _rng.randf_range(0.55, 1.25)
-		var sy := _rng.randf_range(0.45, 0.85)
-		var sz := _rng.randf_range(0.55, 1.25)
-		var b := Basis.from_euler(Vector3(_rng.randf_range(-0.4, 0.4), _rng.randf() * TAU, _rng.randf_range(-0.4, 0.4))).scaled(Vector3(sx, sy, sz))
-		# Small embed offset only: settled_snow_chunk.gdshader tracks live deformed snow height (holes, rims, hills).
-		mm.set_instance_transform(i, Transform3D(b, Vector3(x, 0.005, z)))
+	if spawn_static_chunks:
+		for i in STATIC_CHUNKS:
+			var x := _rng.randf_range(-8.5, 8.5)
+			var z := _rng.randf_range(-14.0, 22.0)
+			var sx := _rng.randf_range(0.55, 1.25)
+			var sy := _rng.randf_range(0.45, 0.85)
+			var sz := _rng.randf_range(0.55, 1.25)
+			var b := Basis.from_euler(Vector3(_rng.randf_range(-0.4, 0.4), _rng.randf() * TAU, _rng.randf_range(-0.4, 0.4))).scaled(Vector3(sx, sy, sz))
+			# Small embed offset only: settled_snow_chunk.gdshader tracks live deformed snow height (holes, rims, hills).
+			mm.set_instance_transform(i, Transform3D(b, Vector3(x, 0.005, z)))
 
 	_chunk_mat = ShaderMaterial.new()
 	_chunk_mat.shader = CHUNK_SHADER
@@ -220,6 +224,26 @@ func bind_to_ground(ground_node: Node) -> void:
 		ground_node.foot_stamped.connect(_on_foot_stamped)
 	if ground_node.has_signal("slide_carved") and not ground_node.slide_carved.is_connected(_on_slide_carved):
 		ground_node.slide_carved.connect(_on_slide_carved)
+
+
+func scatter_static_chunks(filter: Callable, bounds_min: Vector2, bounds_max: Vector2) -> void:
+	if _chunks_mmi == null or _chunks_mmi.multimesh == null:
+		return
+	var mm := _chunks_mmi.multimesh
+	var placed := 0
+	var attempts := 0
+	while placed < STATIC_CHUNKS and attempts < STATIC_CHUNKS * 16:
+		attempts += 1
+		var x := _rng.randf_range(bounds_min.x, bounds_max.x)
+		var z := _rng.randf_range(bounds_min.y, bounds_max.y)
+		if filter.is_valid() and not bool(filter.call(x, z)):
+			continue
+		var sx := _rng.randf_range(0.55, 1.25)
+		var sy := _rng.randf_range(0.45, 0.85)
+		var sz := _rng.randf_range(0.55, 1.25)
+		var b := Basis.from_euler(Vector3(_rng.randf_range(-0.4, 0.4), _rng.randf() * TAU, _rng.randf_range(-0.4, 0.4))).scaled(Vector3(sx, sy, sz))
+		mm.set_instance_transform(placed, Transform3D(b, Vector3(x, 0.005, z)))
+		placed += 1
 
 
 func clear_dynamic_chunks() -> void:
@@ -251,6 +275,8 @@ func _spawn_settled_chunk(pos: Vector3, scale_mul: float) -> void:
 
 
 func _on_foot_stamped(world_pos: Vector3, _side: int, forward_xz: Vector2, strength: float) -> void:
+	if emit_filter.is_valid() and not bool(emit_filter.call(world_pos)):
+		return
 	var fwd := Vector3(forward_xz.x, 0.0, forward_xz.y).normalized()
 	if fwd.length_squared() < 0.01:
 		fwd = Vector3.BACK
@@ -269,6 +295,8 @@ func _on_foot_stamped(world_pos: Vector3, _side: int, forward_xz: Vector2, stren
 
 
 func _on_slide_carved(world_pos: Vector3, forward_xz: Vector2) -> void:
+	if emit_filter.is_valid() and not bool(emit_filter.call(world_pos)):
+		return
 	var fwd := Vector3(forward_xz.x, 0.0, forward_xz.y).normalized()
 	if fwd.length_squared() < 0.01:
 		fwd = Vector3.BACK
@@ -304,7 +332,10 @@ func _physics_process(dt: float) -> void:
 			var vel := player.character.velocity
 			var fwd := Vector3(vel.x, 0.0, vel.z).normalized() if Vector2(vel.x, vel.z).length_squared() > 0.01 else Vector3.BACK
 			var pos := player.character.global_position + fwd * 0.35
-			pos.y = snow_surface_y + 0.04
+			if emit_filter.is_valid() and not bool(emit_filter.call(pos)):
+				return
+			var gy := float(ground_height_sampler.call(pos.x, pos.z)) if ground_height_sampler.is_valid() else 0.0
+			pos.y = gy + snow_surface_y + 0.04
 			_trigger_burst(pos, 0.65, 1.45)
 	else:
 		_slide_timer = 0.0
@@ -315,7 +346,10 @@ func _on_foley_event(e: Dictionary) -> void:
 		return
 	var tag := String(e.get("tag", ""))
 	var pos: Vector3 = e.get("position", player.character.global_position)
-	pos.y = snow_surface_y + 0.03
+	if emit_filter.is_valid() and not bool(emit_filter.call(pos)):
+		return
+	var gy := float(ground_height_sampler.call(pos.x, pos.z)) if ground_height_sampler.is_valid() else 0.0
+	pos.y = gy + snow_surface_y + 0.03
 	var speed := player.character.speed_2d() * GaspCharacter.CM
 	if tag.contains("Land") or tag.contains("Ragdoll"):
 		_trigger_burst(pos, 1.4, 2.9)

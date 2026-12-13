@@ -58,9 +58,18 @@ const HEAD_LENGTH := 0.18
 @export var recovery_rate := 0.0
 @export var follow_target: Node3D
 @export var is_mud_mode := false
+@export var is_combined_mode := false
+@export var hero_cast_shadow := true
 @export var water_level := 0.046
 @export var ripple_world_size := 12.0
 @export var ripple_resolution := 512
+
+var custom_ground_shader: Shader = null
+var ground_height_sampler: Callable
+var puddle_ripple_sampler: Callable
+var _splat_tex: Texture2D
+var _splat_rect := Vector4.ZERO
+var _extra_shader_params := {}
 
 var _stamp_vp: SubViewport
 var _pen: Node2D
@@ -135,12 +144,15 @@ func _ready() -> void:
 	_build_stamp_pipeline()
 	_build_trail_pipeline()
 	_build_filter_pipeline()
-	if is_mud_mode:
+	if is_mud_mode or is_combined_mode:
 		_build_ripple_pipeline()
 	_build_ground_materials()
 	_build_clipmap_meshes()
 	_build_static_floor()
-	set_surface_preset("mud" if is_mud_mode else "snow")
+	if is_combined_mode:
+		set_surface_preset("alpine_combined")
+	else:
+		set_surface_preset("mud" if is_mud_mode else "snow")
 
 
 func _build_stamp_pipeline() -> void:
@@ -275,7 +287,10 @@ func _build_ground_materials() -> void:
 
 func _create_ground_shader_material(level: int) -> ShaderMaterial:
 	var m := ShaderMaterial.new()
-	m.shader = SHADER_MUD if is_mud_mode else SHADER_GROUND
+	if custom_ground_shader != null:
+		m.shader = custom_ground_shader
+	else:
+		m.shader = SHADER_MUD if is_mud_mode else SHADER_GROUND
 	m.set_shader_parameter("patch_level", level)
 	m.set_shader_parameter("trail_tex", _filter_vp.get_texture())
 	m.set_shader_parameter("trail_world_size", trail_world_size)
@@ -286,7 +301,7 @@ func _create_ground_shader_material(level: int) -> ShaderMaterial:
 	m.set_shader_parameter("boot_sole_l", _boot_tex_l)
 	m.set_shader_parameter("boot_sole_r", _boot_tex_r)
 	m.set_shader_parameter("boot_print_size", PRINT_SIZE)
-	if is_mud_mode:
+	if is_mud_mode or is_combined_mode:
 		if not _ripple_vps.is_empty():
 			m.set_shader_parameter("ripple_tex", _ripple_vps[0].get_texture())
 		m.set_shader_parameter("ripple_world_size", ripple_world_size)
@@ -298,7 +313,7 @@ func _create_ground_shader_material(level: int) -> ShaderMaterial:
 			m.set_shader_parameter("mud_rough", load(MUD_TEX_DIR + "brown_mud_02_rough_2k.jpg"))
 		if ResourceLoader.exists(MUD_TEX_DIR + "brown_mud_02_disp_2k.jpg"):
 			m.set_shader_parameter("mud_disp", load(MUD_TEX_DIR + "brown_mud_02_disp_2k.jpg"))
-	else:
+	if not is_mud_mode or is_combined_mode:
 		if ResourceLoader.exists(TEX_DIR + "snow_02_diff_2k.jpg"):
 			m.set_shader_parameter("snow_albedo", load(TEX_DIR + "snow_02_diff_2k.jpg"))
 			m.set_shader_parameter("snow_normal", load(TEX_DIR + "snow_02_nor_gl_2k.jpg"))
@@ -307,6 +322,10 @@ func _create_ground_shader_material(level: int) -> ShaderMaterial:
 			m.set_shader_parameter("snow_disp", load(TEX_DIR + "snow_02_disp_2k.jpg"))
 		if ResourceLoader.exists(TEX_DIR + "dirty_trampled_snow.png"):
 			m.set_shader_parameter("dirty_snow_albedo", load(TEX_DIR + "dirty_trampled_snow.png"))
+	if is_combined_mode and ResourceLoader.exists(TEX_DIR + "pine_bark_diff_2k.jpg"):
+		m.set_shader_parameter("bark_albedo", load(TEX_DIR + "pine_bark_diff_2k.jpg"))
+		m.set_shader_parameter("bark_normal", load(TEX_DIR + "pine_bark_nor_gl_2k.jpg"))
+		m.set_shader_parameter("bark_rough", load(TEX_DIR + "pine_bark_rough_2k.jpg"))
 	return m
 
 
@@ -321,11 +340,12 @@ func _build_clipmap_meshes() -> void:
 	_hero_mesh.mesh = hero_plane
 	_hero_mesh.position = Vector3.ZERO
 	# Real displaced self-shadowing on Snow HeroPatch; off in Mud so flat puddles never show a 5.5m patch shadow edge
-	_hero_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if is_mud_mode else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var want_shadow := false if is_mud_mode else hero_cast_shadow
+	_hero_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_shadow else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_hero_mesh.material_override = _hero_mat
 	_hero_mesh.custom_aabb = AABB(
 		Vector3(-hero_world_size * 0.5, -0.5, -hero_world_size * 0.5),
-		Vector3(hero_world_size, 4.0, hero_world_size)
+		Vector3(hero_world_size, 5.5, hero_world_size)
 	)
 	add_child(_hero_mesh)
 
@@ -342,7 +362,7 @@ func _build_clipmap_meshes() -> void:
 	_mid_mesh.material_override = _mid_mat
 	_mid_mesh.custom_aabb = AABB(
 		Vector3(-trail_world_size * 0.5, -0.5, -trail_world_size * 0.5),
-		Vector3(trail_world_size, 4.0, trail_world_size)
+		Vector3(trail_world_size, 5.5, trail_world_size)
 	)
 	add_child(_mid_mesh)
 
@@ -409,7 +429,7 @@ func _process(dt: float) -> void:
 	for mat: ShaderMaterial in [_hero_mat, _mid_mat, _coarse_mat] + _follower_mats:
 		mat.set_shader_parameter("trail_center", _snapped_center)
 
-	if is_mud_mode and not _ripple_vps.is_empty():
+	if (is_mud_mode or is_combined_mode) and not _ripple_vps.is_empty():
 		var new_rc := Vector2(
 			roundf(target_xz.x / _ripple_grid_step) * _ripple_grid_step,
 			roundf(target_xz.y / _ripple_grid_step) * _ripple_grid_step
@@ -461,7 +481,7 @@ func _collect_stamps() -> void:
 	if sk == null:
 		return
 
-	var ground_y := FLOOR_Y
+	var ground_y := _sample_floor_y(p.character.global_position.x, p.character.global_position.z)
 	if not _initial_prints_done and _frames >= 5:
 		_initial_prints_done = true
 		_stamp_foot_side(sk, 0, ground_y, 0.90, true)
@@ -486,9 +506,9 @@ func _collect_stamps() -> void:
 				continue
 			var ball_pos := (sk.global_transform * sk.get_bone_global_pose(bi)).origin
 			var foot_pos := (sk.global_transform * sk.get_bone_global_pose(fi)).origin
-			var ball_h := ball_pos.y - ground_y
+			var ball_h := ball_pos.y - _sample_floor_y(ball_pos.x, ball_pos.z)
 
-			if is_mud_mode and ball_h < water_level + 0.025 and p.character.speed_2d() > 45.0:
+			if _can_ripple_at(ball_pos.x, ball_pos.z) and ball_h < water_level + 0.025 and p.character.speed_2d() > 45.0:
 				queue_ripple_impulse(Vector2(ball_pos.x, ball_pos.z), 0.16, 0.24)
 
 			var contact_val := -1.0
@@ -519,9 +539,9 @@ func _collect_stamps() -> void:
 			else:
 				fwd_xz = fwd_xz.normalized()
 			_last_slide_emit_pos = slide_xz
-			if is_mud_mode:
+			if _can_ripple_at(slide_xz.x, slide_xz.y):
 				queue_ripple_impulse(slide_xz, 0.28, 0.72)
-			slide_carved.emit(Vector3(slide_xz.x, road_snow_y, slide_xz.y), fwd_xz)
+			slide_carved.emit(Vector3(slide_xz.x, _sample_floor_y(slide_xz.x, slide_xz.y) + road_snow_y, slide_xz.y), fwd_xz)
 	else:
 		_last_slide_emit_pos = Vector2(INF, INF)
 
@@ -583,13 +603,13 @@ func _on_foley_event(e: Dictionary) -> void:
 	var sk := Mannequin.find_skeleton(p.visual)
 	if sk == null:
 		return
-	var ground_y := FLOOR_Y
+	var ground_y := _sample_floor_y(p.character.global_position.x, p.character.global_position.z)
 	var tag := String(e.get("tag", ""))
 	if tag.contains("Land"):
 		_stamp_foot_side(sk, 0, ground_y, 1.1, true)
 		_stamp_foot_side(sk, 1, ground_y, 1.1, true)
 		_foot_ready = [false, false]
-		if is_mud_mode:
+		if _can_ripple_at(p.character.global_position.x, p.character.global_position.z):
 			queue_ripple_impulse(Vector2(p.character.global_position.x, p.character.global_position.z), 0.36, 1.25)
 
 
@@ -627,10 +647,24 @@ func _try_stamp_foot(foot_pos: Vector3, ball_pos: Vector3, side: int, strength: 
 	_last_stamp_time[side] = _clock
 	_last_stamp_pos[side] = center
 	_foot_ready[side] = false
-	if is_mud_mode:
+	if _can_ripple_at(center.x, center.y):
 		queue_ripple_impulse(center, 0.24, clampf(strength * 0.95, 0.4, 1.25))
-	foot_stamped.emit(Vector3(center.x, road_snow_y, center.y), side, fwd, strength)
+	foot_stamped.emit(Vector3(center.x, _sample_floor_y(center.x, center.y) + road_snow_y, center.y), side, fwd, strength)
 	return true
+
+
+func _sample_floor_y(x: float, z: float) -> float:
+	if ground_height_sampler.is_valid():
+		return float(ground_height_sampler.call(x, z))
+	return FLOOR_Y
+
+
+func _can_ripple_at(x: float, z: float) -> bool:
+	if is_mud_mode:
+		return true
+	if is_combined_mode and puddle_ripple_sampler.is_valid():
+		return bool(puddle_ripple_sampler.call(x, z))
+	return false
 
 
 func _record_footprint_ring(center: Vector2, angle: float, side: int, strength: float, gait_bias: float) -> void:
@@ -650,7 +684,7 @@ func _record_footprint_ring(center: Vector2, angle: float, side: int, strength: 
 
 
 func queue_ripple_impulse(world_xz: Vector2, radius_m: float, strength: float) -> void:
-	if not is_mud_mode or _ripple_imp_vp == null:
+	if (not is_mud_mode and not is_combined_mode) or _ripple_imp_vp == null:
 		return
 	var ruv := (world_xz - _ripple_center) / ripple_world_size + Vector2(0.5, 0.5)
 	if ruv.x < 0.02 or ruv.y < 0.02 or ruv.x > 0.98 or ruv.y > 0.98:
@@ -715,6 +749,21 @@ func set_forest_heightmap(tex: Texture2D, rect: Vector4, road_half_w: float) -> 
 		mat.set_shader_parameter("road_half_width", road_half_w)
 
 
+func set_splat_map(tex: Texture2D, rect: Vector4) -> void:
+	_splat_tex = tex
+	_splat_rect = rect
+	for mat: ShaderMaterial in [_hero_mat, _mid_mat, _coarse_mat] + _follower_mats:
+		mat.set_shader_parameter("splat_map", tex)
+		mat.set_shader_parameter("splat_rect", rect)
+
+
+func set_combined_params(params: Dictionary) -> void:
+	for k: String in params:
+		_extra_shader_params[k] = params[k]
+		for mat: ShaderMaterial in [_hero_mat, _mid_mat, _coarse_mat] + _follower_mats:
+			mat.set_shader_parameter(k, params[k])
+
+
 func register_follower_material(mat: ShaderMaterial) -> void:
 	if mat == null or _follower_mats.has(mat):
 		return
@@ -726,8 +775,13 @@ func register_follower_material(mat: ShaderMaterial) -> void:
 	if _base_height_tex != null:
 		mat.set_shader_parameter("base_height", _base_height_tex)
 		mat.set_shader_parameter("base_rect", _base_rect)
+	if _splat_tex != null:
+		mat.set_shader_parameter("splat_map", _splat_tex)
+		mat.set_shader_parameter("splat_rect", _splat_rect)
 	for k: String in _surface_params:
 		mat.set_shader_parameter(k, _surface_params[k])
+	for k: String in _extra_shader_params:
+		mat.set_shader_parameter(k, _extra_shader_params[k])
 
 
 func set_sun_direction(dir_toward_sun: Vector3) -> void:
@@ -769,7 +823,24 @@ func get_ripple_texture() -> ViewportTexture:
 
 func set_surface_preset(mode_name: String) -> void:
 	var params: Dictionary
-	if mode_name == "mud":
+	if mode_name == "alpine_combined":
+		params = {
+			"water_level": water_level,
+			"disp_amplitude": 0.025,
+			"mound_amplitude": 0.026,
+			"lump_amplitude": 0.018,
+			"crust_strength": 0.015,
+			"trench_depth": 0.125,
+			"track_floor": 0.002,
+			"rim_height": 0.044,
+			"snow_color": Color(0.95, 0.97, 1.0),
+			"trodden_color": Color(0.54, 0.65, 0.82),
+			"rim_color": Color(0.99, 0.995, 1.0),
+			"shaded_color": Color(0.46, 0.58, 0.78),
+			"sparkle_strength": 0.88,
+			"sss_strength": 0.30,
+		}
+	elif mode_name == "mud":
 		params = {
 			"water_level": water_level,
 			"disp_amplitude": 0.024,

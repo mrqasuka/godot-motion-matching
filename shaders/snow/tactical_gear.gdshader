@@ -1,10 +1,13 @@
 shader_type spatial;
 
-uniform int env_mode = 0; // 0 = Snow, 1 = Mud
+uniform int env_mode = 0; // 0 = Snow, 1 = Mud, 2 = Combined Alpine Snow+Mud
 uniform int part_mode = 0; // 0 = Upper, 1 = Pants, 2 = Boots
 uniform float ground_y = 0.0;
 uniform float surface_depth = 0.075;
+uniform float env_snow_coat = 0.25;
+uniform float env_mud_coat = 0.65;
 uniform sampler2D detail_normal : hint_normal, filter_linear_mipmap_anisotropic;
+uniform sampler2D mud_detail_normal : hint_normal, filter_linear_mipmap_anisotropic;
 
 float hash31(vec3 p) {
 	p = fract(p * 0.1031);
@@ -86,14 +89,35 @@ void fragment() {
 		// Upper mannequin winter/field suit
 		vec3 snow_upper = mix(vec3(0.13, 0.15, 0.185), vec3(0.19, 0.21, 0.25), panel * 0.65 + micro * 0.35);
 		vec3 mud_upper = mix(vec3(0.10, 0.115, 0.09), vec3(0.155, 0.17, 0.135), panel * 0.65 + micro * 0.35);
-		base_col = (env_mode == 1) ? mud_upper : snow_upper;
+		base_col = (env_mode == 1) ? mud_upper : ((env_mode == 2) ? mix(snow_upper, mud_upper, 0.55) : snow_upper);
 		base_rough = 0.76;
 	}
 
 	vec2 dn_uv = world_pos.xz / 0.55 + vec2(world_pos.y * 0.7, 0.0);
 	NORMAL_MAP = texture(detail_normal, dn_uv).rgb;
 
-	if (env_mode == 1) {
+	if (env_mode == 2) {
+		float mud_zone = (part_mode == 2) ? (surface_depth + 0.078) : ((part_mode == 1) ? (surface_depth + 0.135) : 0.0);
+		float mud_raw = (part_mode == 0) ? 0.0 : (1.0 - smoothstep(0.015, mud_zone, rel_y + cake_n * 0.07)) * (0.42 + 0.55 * cake_n);
+		float mud_mask = clamp(mud_raw * (part_mode == 2 ? 0.85 : 0.55) * env_mud_coat, 0.0, 1.0);
+		float boot_frost = (part_mode == 2) ? (1.0 - smoothstep(0.02, surface_depth + 0.055, rel_y + cake_n * 0.06)) * (0.35 + 0.45 * cake_n) : 0.0;
+		float cuff_frost = (part_mode == 1) ? (1.0 - smoothstep(0.16, 0.30, rel_y + cake_n * 0.08)) * (0.18 + 0.30 * cake_n) : 0.0;
+		float shoulder_frost = (part_mode == 0) ? smoothstep(0.60, 0.94, world_n.y) * smoothstep(0.50, 0.85, rel_y) * smoothstep(0.42, 0.78, cake_n) * 0.34 : 0.0;
+		float snow_mask = clamp(max(max(boot_frost, cuff_frost), shoulder_frost) * env_snow_coat, 0.0, 1.0) * (1.0 - mud_mask * 0.75);
+
+		vec3 mud_col = vec3(0.052, 0.036, 0.022) * (0.85 + 0.30 * cake_n);
+		vec3 snow_col = vec3(0.92, 0.95, 0.99) * (0.92 + 0.08 * cake_n);
+		vec3 out_col = mix(base_col, mud_col, mud_mask);
+		out_col = mix(out_col, snow_col, snow_mask);
+		float out_rough = mix(mix(base_rough, 0.16, mud_mask), 0.82, snow_mask);
+		float out_spec = mix(mix(base_spec, 0.64, mud_mask), 0.48, snow_mask);
+		float out_depth = mix(mix(part_mode == 1 ? 0.22 : 0.18, 1.15, mud_mask), 1.20, snow_mask);
+		NORMAL_MAP = mix(NORMAL_MAP, texture(mud_detail_normal, dn_uv).rgb, mud_mask);
+		ALBEDO = out_col;
+		ROUGHNESS = out_rough;
+		SPECULAR = out_spec;
+		NORMAL_MAP_DEPTH = out_depth;
+	} else if (env_mode == 1) {
 		// Wet mud splatters rising on lower boots and cargo cuffs
 		float mud_zone = (part_mode == 2) ? (surface_depth + 0.075) : ((part_mode == 1) ? (surface_depth + 0.13) : 0.0);
 		float mud_coat = (part_mode == 0) ? 0.0 : (1.0 - smoothstep(0.015, mud_zone, rel_y + cake_n * 0.07)) * (0.40 + 0.55 * cake_n);
