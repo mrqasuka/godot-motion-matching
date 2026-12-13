@@ -26,6 +26,8 @@ var positions := PackedVector3Array()
 var facings := PackedFloat32Array()
 var time_to_land := 0.0
 var _last_controller_yaw := NAN
+var _ray_query: PhysicsRayQueryParameters3D
+var _exclude_rid: RID
 
 
 func sample_count() -> int:
@@ -163,10 +165,39 @@ func _collide(c: GaspCharacter, world: World3D) -> void:
 	var space := world.direct_space_state
 	var g := GaspCharacter.GRAVITY * CM
 	var vz := c.velocity_cm.y * CM
+	var start_y: float = (sample_at(0.0)[0] as Vector3).y
+	var rid := c.get_rid()
+	if _ray_query == null or _exclude_rid != rid:
+		_exclude_rid = rid
+		_ray_query = PhysicsRayQueryParameters3D.new()
+		_ray_query.collision_mask = 1  # world only, not the ragdoll's bodies
+		_ray_query.exclude = [rid]
+
+	# Stationary grounded fast-path: all predicted samples share the same XZ spot, so 1 raycast suffices.
+	if c.velocity_cm.length_squared() < 1.0 and c.acceleration_cm.length_squared() < 1.0 and c.is_on_floor() and not c.is_sliding():
+		for i in range(1, times.size()):
+			if times[i] <= 0.0:
+				continue
+			var dt0 := times[i] - times[i - 1]
+			var p := positions[i]
+			p.y -= 0.5 * g * dt0 * dt0
+			_ray_query.from = p + Vector3.UP * MAX_OBSTACLE_HEIGHT
+			_ray_query.to = p
+			var hit := space.intersect_ray(_ray_query)
+			if not hit.is_empty():
+				var hit_y: float = (hit["position"] as Vector3).y + FLOOR_OFFSET
+				var fall := absf(hit_y - start_y)
+				time_to_land = (vz / g) + sqrt(vz * vz + 2.0 * g * fall) / g
+				for j in range(i, times.size()):
+					var pj := positions[j]
+					pj.y = hit_y
+					positions[j] = pj
+				return
+			break
+
 	var free_fall := 0.0
 	var landed := false
 	var first_fall := true
-	var start_y: float = (sample_at(0.0)[0] as Vector3).y
 	for i in range(1, times.size()):
 		if times[i] <= 0.0:
 			continue
@@ -175,10 +206,9 @@ func _collide(c: GaspCharacter, world: World3D) -> void:
 		if landed:
 			p.y = positions[i - 1].y
 		p.y -= 0.5 * g * free_fall * free_fall
-		var query := PhysicsRayQueryParameters3D.create(p + Vector3.UP * MAX_OBSTACLE_HEIGHT, p)
-		query.exclude = [c.get_rid()]
-		query.collision_mask = 1  # world only, not the ragdoll's bodies
-		var hit := space.intersect_ray(query)
+		_ray_query.from = p + Vector3.UP * MAX_OBSTACLE_HEIGHT
+		_ray_query.to = p
+		var hit := space.intersect_ray(_ray_query)
 		if not hit.is_empty():
 			p.y = hit["position"].y + FLOOR_OFFSET
 			landed = true

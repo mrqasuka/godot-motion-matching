@@ -74,6 +74,7 @@ var _steer_states := {}
 ## {actual, dir, rot, cc, first, updated}.
 var _warp_states := {}
 static var _warp_curves := {}   # sequence -> Enable_Warping curve
+static var _stripped_libs := {} # clip res path -> shared stripped AnimationLibrary
 var _action_anims := {}         # tree animation names played as actions
 var _movement_direction := "F"
 ## Blend profile and orientation warping on the pose (scripts/motion/blend_stack_pose.gd).
@@ -172,8 +173,7 @@ func _build_tree() -> void:
 		for clip: String in db.entry_clip:
 			if clip_names.has(clip):
 				continue
-			var lib: AnimationLibrary = load(clip).duplicate(true)
-			Mannequin.strip_limb_positions(lib.get_animation(lib.get_animation_list()[0]))
+			var lib := _get_stripped_lib(clip)
 			var lib_name := "c%d" % index
 			index += 1
 			tree.add_animation_library(lib_name, lib)
@@ -246,13 +246,22 @@ func stop_action() -> void:
 	action_finished.emit(clip)
 
 
+## Returns a shared AnimationLibrary with limb position tracks stripped (reused across all characters).
+static func _get_stripped_lib(clip: String) -> AnimationLibrary:
+	var lib: AnimationLibrary = _stripped_libs.get(clip)
+	if lib == null:
+		lib = load(clip).duplicate(true)
+		Mannequin.strip_limb_positions(lib.get_animation(lib.get_animation_list()[0]))
+		_stripped_libs[clip] = lib
+	return lib
+
+
 ## Adds clips to the animation tree (for actions that aren't in any searched database).
 func load_clips(clips: Array) -> void:
 	for clip: String in clips:
 		if clip_names.has(clip):
 			continue
-		var lib: AnimationLibrary = load(clip).duplicate(true)
-		Mannequin.strip_limb_positions(lib.get_animation(lib.get_animation_list()[0]))
+		var lib := _get_stripped_lib(clip)
 		var lib_name := "a%d" % clip_names.size()
 		tree.add_animation_library(lib_name, lib)
 		clip_names[clip] = "%s/%s" % [lib_name, lib.get_animation_list()[0]]

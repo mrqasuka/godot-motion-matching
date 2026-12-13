@@ -22,6 +22,8 @@ const IK_CHAINS := ["LeftLeg", "RightLeg", "LeftArm", "RightArm"]
 var chain_curves := {}
 
 static var _data: Dictionary
+static var _cs_chains := {}       # bone_name -> Array of [bone_name, is_pos_bone, cs_rest]
+static var _sk_bone_maps := {}    # sk_instance_id -> Dictionary {bone_name -> bone_idx}
 
 var _n := 0
 var _t_parent: PackedInt32Array
@@ -43,6 +45,9 @@ var _fk_of_bone: PackedInt32Array    # Manny bone -> index in _fk, or -1
 var _ik: Array[Dictionary] = []
 var _S: Array[Transform3D] = []
 var _T: Array[Transform3D] = []
+var _cache_frame := -1
+var _cached_pos := PackedVector3Array()
+var _cached_rot: Array[Quaternion] = []
 
 
 static func data() -> Dictionary:
@@ -152,6 +157,9 @@ func setup(skeleton: Skeleton3D) -> void:
 		_ik.append(ik)
 	_S.resize(sn)
 	_T.resize(_n)
+	_cached_pos.resize(_n)
+	_cached_rot.resize(_n)
+	_cache_frame = -1
 
 
 ## Sets chain_curves from the playing clips: each curve in the curve map, weighted by the clips' blend
@@ -198,27 +206,58 @@ static func eval_curve(c: Dictionary, t: float) -> float:
 	return bezier_interpolate(p0, p1, p2, p3, a)
 
 
+## Invalidates the per-physics-frame retarget cache after mid-tick pose/transform changes.
+func invalidate_cache() -> void:
+	_cache_frame = -1
+
+
 ## A bone of the clip skeleton (UEFN mannequin) in skeleton space for the pose before modifiers: the
 ## skeleton's joint rotations on the clip skeleton's bone offsets. What the databases measured.
 static func source_pose(sk: Skeleton3D, bone: String) -> Transform3D:
-	var cs := Mannequin.clip_skeleton()
+	var chain: Array
+	if _cs_chains.has(bone):
+		chain = _cs_chains[bone]
+	else:
+		var cs := Mannequin.clip_skeleton()
+		chain = []
+		var b := cs.find_bone(bone)
+		while b >= 0:
+			var n := cs.get_bone_name(b)
+			chain.append([n, n in Mannequin.POSITION_BONES, cs.get_bone_rest(b)])
+			b = cs.get_bone_parent(b)
+		_cs_chains[bone] = chain
+	var id := sk.get_instance_id()
+	var bmap: Dictionary = _sk_bone_maps.get(id, {})
+	if bmap.is_empty():
+		if _sk_bone_maps.size() > 64:
+			_sk_bone_maps.clear()
+		_sk_bone_maps[id] = bmap
 	var xf := Transform3D.IDENTITY
-	var b := cs.find_bone(bone)
-	while b >= 0:
-		var n := cs.get_bone_name(b)
-		var mb := sk.find_bone(n)
-		var local := cs.get_bone_rest(b)
+	for step: Array in chain:
+		var n: String = step[0]
+		var mb: int
+		if bmap.has(n):
+			mb = bmap[n]
+		else:
+			mb = sk.find_bone(n)
+			bmap[n] = mb
+		var local: Transform3D = step[2]
 		if mb >= 0:
-			var pos := sk.get_bone_pose_position(mb) if n in Mannequin.POSITION_BONES else local.origin
+			var pos := sk.get_bone_pose_position(mb) if step[1] else local.origin
 			local = Transform3D(Basis(sk.get_bone_pose_rotation(mb)), pos)
 		xf = local * xf
-		b = cs.get_bone_parent(b)
 	return xf
 
 
 func _process_modification_with_delta(_delta: float) -> void:
 	var sk := get_skeleton()
 	if sk == null or _fk.is_empty():
+		return
+	var frame := Engine.get_physics_frames()
+	if frame == _cache_frame:
+		for b in _n:
+			sk.set_bone_pose_position(b, _cached_pos[b])
+			sk.set_bone_pose_rotation(b, _cached_rot[b])
 		return
 	# Source pose (the UEFN mannequin's), in skeleton space.
 	for b in _s_names.size():
@@ -257,9 +296,13 @@ func _process_modification_with_delta(_delta: float) -> void:
 		locals[b] = _parent_of(_T, _t_parent, b).affine_inverse() * _T[b]
 	for ik in _ik:
 		_solve_limb(ik, locals)
+	_cache_frame = frame
 	for b in _n:
+		var q := locals[b].basis.get_rotation_quaternion()
+		_cached_pos[b] = locals[b].origin
+		_cached_rot[b] = q
 		sk.set_bone_pose_position(b, locals[b].origin)
-		sk.set_bone_pose_rotation(b, locals[b].basis.get_rotation_quaternion())
+		sk.set_bone_pose_rotation(b, q)
 
 
 ## FChainDecoderFK::DecodePose for one chain: the source chain is re-hung from the target chain's parent

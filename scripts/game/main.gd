@@ -46,6 +46,8 @@ func _ready() -> void:
 	for path: String in COMPONENTS:
 		if ResourceLoader.exists(path):
 			var component: Node = load(path).new()
+			if component.get("euphoria_enabled") != null:
+				component.euphoria_enabled = true
 			player.add_component(component)
 			if path.contains("traversal"):
 				player.matcher.traversal = component
@@ -66,7 +68,10 @@ func spawn_npc(npc_name: String, at: Vector3, patrol: bool, yaw := 0.0) -> Playe
 	p.matcher.visual_yaw = yaw
 	for path: String in NPC_COMPONENTS:
 		if ResourceLoader.exists(path):
-			p.add_component(load(path).new())
+			var comp: Node = load(path).new()
+			if comp.get("euphoria_enabled") != null:
+				comp.euphoria_enabled = true
+			p.add_component(comp)
 	var brain := NPC_PATROL.new()
 	brain.points = NPC_PATH
 	brain.patrol = patrol

@@ -141,6 +141,7 @@ func _physics_process(dt: float) -> void:
 
 
 var _pivot := Vector3.INF
+var _cam_query: PhysicsShapeQueryParameters3D
 
 
 ## Moves the character to a point (capsule centre) facing `to_yaw`, as Unreal's TeleportTo: velocity
@@ -149,13 +150,15 @@ func teleport(to: Vector3, to_yaw: float) -> void:
 	character.global_position = to - Vector3(0, GaspCharacter.CAPSULE_HALF_HEIGHT * GaspCharacter.CM, 0)
 	character.yaw = to_yaw
 	matcher.visual_yaw = to_yaw
+	if matcher != null and matcher.retarget != null:
+		matcher.retarget.invalidate_cache()
 	reset_physics_interpolation()
 	_pivot = Vector3.INF
 
 
 # The camera runs every rendered frame (not only physics ticks), so it stays smooth on fast screens.
 func _process(dt: float) -> void:
-	if is_npc:
+	if is_npc or camera == null or not camera.current:
 		return
 	_update_camera(dt)
 
@@ -181,15 +184,16 @@ func _update_camera(dt: float) -> void:
 	var rot := Basis(Vector3.UP, camera_yaw) * Basis(Vector3.RIGHT, camera_pitch)
 	var want := _pivot + rot * Vector3(CAMERA_RIGHT, up, back)
 	# Keep the camera out of walls: sweep a small sphere from the pivot toward where it wants to be.
-	var q := PhysicsShapeQueryParameters3D.new()
-	var ball := SphereShape3D.new()
-	ball.radius = CAMERA_RADIUS
-	q.shape = ball
-	q.transform = Transform3D(Basis.IDENTITY, _pivot)
-	q.motion = want - _pivot
-	q.collision_mask = 1
-	q.exclude = [character.get_rid()]
-	var hit := get_world_3d().direct_space_state.cast_motion(q)
+	if _cam_query == null:
+		_cam_query = PhysicsShapeQueryParameters3D.new()
+		var ball := SphereShape3D.new()
+		ball.radius = CAMERA_RADIUS
+		_cam_query.shape = ball
+		_cam_query.collision_mask = 1
+		_cam_query.exclude = [character.get_rid()]
+	_cam_query.transform = Transform3D(Basis.IDENTITY, _pivot)
+	_cam_query.motion = want - _pivot
+	var hit := get_world_3d().direct_space_state.cast_motion(_cam_query)
 	camera.global_position = _pivot + (want - _pivot) * minf(hit[0], 1.0)
 	# Aimed down at the pivot from the raised offset, so the body stays centred in frame.
 	camera.global_basis = rot * Basis(Vector3.RIGHT, -atan2(up, back))
