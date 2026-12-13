@@ -334,16 +334,30 @@ func _solve_limb(ik: Dictionary, locals: Array[Transform3D]) -> void:
 	var a: float = ik["upper"]
 	var b: float = ik["lower"]
 	var axis: Vector3 = goal_pos - root.origin
-	var d := clampf(axis.length(), absf(a - b) + 1e-5, a + b - 1e-5)
+	var raw_d := axis.length()
+	var d := raw_d
+	if ik.has("align"):
+		var soft_start := (a + b) * 0.94
+		var hard_max := (a + b) * 0.992
+		if raw_d > soft_start:
+			var span := hard_max - soft_start
+			d = soft_start + span * (1.0 - exp(-(raw_d - soft_start) / span))
+	d = clampf(d, absf(a - b) + 1e-5, a + b - 1e-5)
 	axis = axis.normalized()
 	# The solve starts from the FK pose and moves it as little as it can: the knee stays in the plane of
 	# the FK knee, or about the hinge axis when the FK limb is straight.
 	# A straight or overstraightened FK limb bends forward about the hinge (the preferred angle).
 	var hinge_side := mid.basis.z.normalized().cross(axis) * float(ik["bend_sign"])
+	var hinge_dir := hinge_side.normalized()
 	var side := (mid.origin - root.origin).slide(axis)
-	if side.length() < 0.02 * a or side.dot(hinge_side) <= 0.0:
-		side = hinge_side
-	side = side.normalized()
+	var side_len := side.length()
+	if side_len > 1e-5:
+		var side_dir := side / side_len
+		var w_len := smoothstep(0.02 * a, 0.12 * a, side_len)
+		var w_dot := smoothstep(0.0, 0.35, side_dir.dot(hinge_dir))
+		side = hinge_dir.lerp(side_dir, w_len * w_dot).normalized()
+	else:
+		side = hinge_dir
 	var x := (a * a - b * b + d * d) / (2.0 * d)
 	var knee: Vector3 = root.origin + axis * x + side * sqrt(maxf(a * a - x * x, 0.0))
 	var r1 := Quaternion((mid.origin - root.origin).normalized(), (knee - root.origin).normalized())
@@ -360,13 +374,16 @@ func _solve_limb(ik: Dictionary, locals: Array[Transform3D]) -> void:
 	# axes up, which matches Unreal's own retarget of the clips best (tools/checks/check_retarget_vs_unreal.gd).
 	if ik.has("align"):
 		var s_axis := (_S[s[2]].origin - _S[s[0]].origin).normalized()
-		var s_pole := _S[s[0]].basis[ik["s_pole_axis"]].slide(s_axis).normalized()
-		var t_pole := new_root.basis[ik["t_pole_axis"]].slide(axis).normalized()
-		var align_settings: Dictionary = ik["align"]
-		var turn := Quaternion(axis, t_pole.signed_angle_to(s_pole, axis) * float(align_settings["alpha"]))
-		var mid_local := new_root.affine_inverse() * new_mid
-		new_root = Transform3D(Basis((turn * new_root.basis.get_rotation_quaternion()).normalized()), root.origin)
-		new_mid = new_root * mid_local
+		var s_pole_raw := _S[s[0]].basis[ik["s_pole_axis"]].slide(s_axis)
+		var t_pole_raw := new_root.basis[ik["t_pole_axis"]].slide(axis)
+		if s_pole_raw.length_squared() > 1e-12 and t_pole_raw.length_squared() > 1e-12:
+			var s_pole := s_pole_raw.normalized()
+			var t_pole := t_pole_raw.normalized()
+			var align_settings: Dictionary = ik["align"]
+			var turn := Quaternion(axis, t_pole.signed_angle_to(s_pole, axis) * float(align_settings["alpha"]))
+			var mid_local := new_root.affine_inverse() * new_mid
+			new_root = Transform3D(Basis((turn * new_root.basis.get_rotation_quaternion()).normalized()), root.origin)
+			new_mid = new_root * mid_local
 	locals[t[0]] = _parent_of(_T, _t_parent, t[0]).affine_inverse() * new_root
 	locals[t[1]] = new_root.affine_inverse() * new_mid
 	locals[t[2]] = new_mid.affine_inverse() * Transform3D(Basis(goal_rot), end_pos)

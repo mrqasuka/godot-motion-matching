@@ -794,6 +794,12 @@ func _update_foot_pinning(k: int, contact_w: float, animated_toe_ctrl: String) -
 	if foot_pinned[k]:
 		if not wants:
 			foot_pinned[k] = false
+			var atg_w := toW(atg)
+			pin_anim_transform_world[k] = atg_w
+			var pt_rel: Transform3D = pin_transform_world[k]
+			pin_transform_world[k] = Transform3D(pt_rel.basis, Vector3(pt_rel.origin.x, pt_rel.origin.y, atg_w.origin.z))
+			var speed := 1.0 / PIN_BLEND_OUT_SMOOTHING_TIME if PIN_BLEND_OUT_SMOOTHING_TIME > 0.0001 else 0.0
+			pin_weight[k] = _alpha_linear_interp(pin_weight[k], speed, 0.0)
 		else:
 			pin_anim_transform_world[k] = toW(atg)
 			var pt: Transform3D = pin_transform_world[k]
@@ -863,8 +869,8 @@ func _compute_pinned_toe(anim_g: Transform3D, pin_w: Transform3D) -> Transform3D
 func _pinned_toe_target(pin_w: Transform3D, pin_anim_w: Transform3D, anim_g: Transform3D, weight: float) -> Transform3D:
 	var pinned_g := fromW(_compute_pinned_toe(anim_g, pin_w))
 	var unlock := Transform3D(pinned_g.basis, fromWp((toW(anim_g).origin - pin_anim_w.origin) + pin_w.origin))
-	var b := pinned_g if weight > 0.99 else unlock
 	var e := cubic_ease_in_out(clampf(weight, 0.0, 1.0))
+	var b := pinned_g if weight > 0.99 else lerp_transform(unlock, pinned_g, e)
 	return lerp_transform(anim_g, b, e)
 	# ClampFootMinHeightToReferencePose is false.
 
@@ -960,8 +966,13 @@ func _solve_leg_ik(upper: String, lower: String, foot_bone: String, foot_control
 	var r1 := rel(foot_control, upper)
 	var r0 := rel(foot_bone, upper)
 	var max_len := maxf(r0.origin.length(), leg_length * HYPER_EXTENSION_LIMIT_FACTOR) + 0.1
-	if r1.origin.length_squared() > max_len * max_len:
-		var v := Transform3D(r1.basis, clamp_length(r1.origin, 0.0, max_len))
+	var hard_max := minf(max_len, leg_length * 0.990)
+	var soft_start := leg_length * 0.94
+	var d_len := r1.origin.length()
+	if d_len > soft_start and hard_max > soft_start + 1e-3:
+		var span := hard_max - soft_start
+		var soft_len := soft_start + span * (1.0 - exp(-(d_len - soft_start) / span))
+		var v := Transform3D(r1.basis, r1.origin * (soft_len / d_len))
 		setG(clamped_null, G(upper) * v)
 	else:
 		setG(clamped_null, G(foot_control))
@@ -988,18 +999,27 @@ func _two_bone_ik_simple(a_name: String, b_name: String, eff_name: String, effec
 	tc.origin = sol[1]
 	var ra := rq(ta)
 	var rb := rq(tb)
+	var mid_ab := (tc.origin + ta.origin) * 0.5
+	var bend_raw := tb.origin - mid_ab
+	var pole_vec := pole - root
 	var axis := ra * primary
 	var t1 := tb.origin - ta.origin
 	var bone_b_loc := tb.origin
-	var fully_extended := false
 	if not nearly_zero_v(t1) and not nearly_zero_v(axis):
 		t1 = safe_normal(t1)
-		fully_extended = absf(safe_normal(tc.origin - root).dot(t1) - 1.0) < 1e-4
 		ra = (LEG_IK.find_between(axis, t1) * ra).normalized()
 		axis = ra * secondary
-		var t2 := (pole - root) if fully_extended else (bone_b_loc - (tc.origin + ta.origin) * 0.5)
+		var pole_perp := pole_vec - pole_vec.dot(t1) * t1
+		var bend_perp := bend_raw - bend_raw.dot(t1) * t1
+		var bend_w := smoothstep(0.005 * len_a, 0.04 * len_a, bend_perp.length())
+		var t2 := safe_normal(pole_perp)
+		if not nearly_zero_v(bend_perp):
+			var bend_dir := safe_normal(bend_perp)
+			if nearly_zero_v(t2) or t2.dot(bend_dir) < 0.0:
+				t2 = bend_dir
+			else:
+				t2 = safe_normal(t2.lerp(bend_dir, bend_w))
 		if not nearly_zero_v(t2) and not nearly_zero_v(axis):
-			t2 = safe_normal(t2 - t2.dot(t1) * t1)
 			ra = (LEG_IK.find_between(axis, t2) * ra).normalized()
 	# TB's rotation starts as TA's original rotation.
 	axis = rb * primary
@@ -1008,9 +1028,17 @@ func _two_bone_ik_simple(a_name: String, b_name: String, eff_name: String, effec
 		t1 = safe_normal(t1)
 		rb = (LEG_IK.find_between(axis, t1) * rb).normalized()
 		axis = rb * secondary
-		var t2 := (pole - bone_b_loc) if fully_extended else (bone_b_loc - (tc.origin + ta.origin) * 0.5)
+		var pole_perp_b := pole_vec - pole_vec.dot(t1) * t1
+		var bend_perp_b := bend_raw - bend_raw.dot(t1) * t1
+		var bend_w_b := smoothstep(0.005 * len_b, 0.04 * len_b, bend_perp_b.length())
+		var t2 := safe_normal(pole_perp_b)
+		if not nearly_zero_v(bend_perp_b):
+			var bend_dir_b := safe_normal(bend_perp_b)
+			if nearly_zero_v(t2) or t2.dot(bend_dir_b) < 0.0:
+				t2 = bend_dir_b
+			else:
+				t2 = safe_normal(t2.lerp(bend_dir_b, bend_w_b))
 		if not nearly_zero_v(t2) and not nearly_zero_v(axis):
-			t2 = safe_normal(t2 - t2.dot(t1) * t1)
 			rb = (LEG_IK.find_between(axis, t2) * rb).normalized()
 	_set_global(_id[a_name], xf(ra, ta.origin))
 	_set_global(_id[b_name], xf(rb, tb.origin))

@@ -362,7 +362,7 @@ func _build_static_floor() -> void:
 
 func _process(dt: float) -> void:
 	_frames += 1
-	_clock += dt
+	_clock += minf(dt, 0.05)
 
 	var target_xz := Vector2.ZERO
 	if is_instance_valid(follow_target):

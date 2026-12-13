@@ -659,7 +659,7 @@ func _steered_turn(dt: float) -> float:
 		var speed_cm := (p[4] as Vector3).length() / CM / dt
 		# OrientationWarping_1 comes first in the graph; its angle blends with each bone's weights.
 		var warp := _orientation_warp(p, dt)
-		blend_stack_pose.root_angle += warp * root_w[i]
+		blend_stack_pose.root_angle += warp * float(p[2])
 		blend_stack_pose.spine_angle += warp * float(p[2])
 		blend_stack_pose.foot_angle += warp * foot_w[i]
 		# Steering_1: disabled below 10 cm/s of root motion; procedural 0.4 s, animated 2.0 s.
@@ -697,11 +697,16 @@ func _clocks(players: Array) -> Array:
 ## LocomotionDirection = LastNonZeroVelocity, alpha = the clip's Enable_Warping curve). Returns the
 ## angle it turns that player's pose by (radians about the root's up), alpha applied.
 func _orientation_warp(p: Array, dt: float) -> float:
-	var st: Dictionary = _warp_states.get(p[3], {"actual": 0.0, "dir": Vector3.ZERO, "rot": Quaternion(), "cc": 0.0, "first": true, "updated": false})
+	var st: Dictionary = _warp_states.get(p[3], {"actual": 0.0, "out": 0.0, "has_out": false, "dir": Vector3.ZERO, "rot": Quaternion(), "cc": 0.0, "first": true, "updated": false})
 	_warp_states[p[3]] = st
 	var alpha := clampf(_warp_alpha(p[0], p[1]), 0.0, 1.0)
-	if alpha <= 0.00001:  # not relevant: the node doesn't update
+	if alpha <= 0.00001:  # not relevant: smoothly decay residual warp output across sudden curve cliffs
 		st["updated"] = false
+		st["actual"] = 0.0
+		if st.get("has_out", false) and absf(float(st["out"])) > 1e-4:
+			st["out"] = _finterp_to(float(st["out"]), 0.0, dt, OW_ROTATION_INTERP_SPEED)
+			return float(st["out"])
+		st["out"] = 0.0
 		return 0.0
 	if not st["first"] and not st["updated"]:  # became relevant again: Reset
 		st["first"] = true
@@ -737,10 +742,15 @@ func _orientation_warp(p: Array, dt: float) -> float:
 		actual = clampf(_finterp_to(actual, target, dt, OW_ROTATION_INTERP_SPEED), actual - OW_MAX_CORRECTION, actual + OW_MAX_CORRECTION)
 	else:
 		actual = target
-	actual = clampf(actual, -OW_MAX_CORRECTION, OW_MAX_CORRECTION) * alpha
-	st["actual"] = actual
+	var raw_out := clampf(actual, -OW_MAX_CORRECTION, OW_MAX_CORRECTION) * alpha
+	st["actual"] = raw_out
 	st["first"] = false
-	return actual
+	if not st.get("has_out", false):
+		st["out"] = raw_out
+		st["has_out"] = true
+	else:
+		st["out"] = _finterp_to(float(st["out"]), raw_out, dt, OW_ROTATION_INTERP_SPEED)
+	return float(st["out"])
 
 
 func _warp_alpha(clip: StringName, time: float) -> float:
