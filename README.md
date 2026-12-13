@@ -1,12 +1,12 @@
 # Godot Motion Matching
 
-A Godot 4.7 port of Unreal Engine 5.8's Game Animation Sample: motion matching locomotion, traversal (vault, mantle, climb), the active ragdoll with get-ups, shoves, tackles and takedowns, foot placement and foley. It runs on the sample's own pose search databases, schemas, chooser tables and settings.
+A Godot 4.8 port of Unreal Engine 5.8's Game Animation Sample: motion matching locomotion, traversal (vault, mantle, climb), the active ragdoll with get-ups, shoves, tackles and takedowns, foot placement and foley. It runs on the sample's own pose search databases, schemas, chooser tables and settings.
 
 None of the sample's content is in this repository: no animations, meshes, skeletons, sounds or data. After you clone it, one script exports them from your own copy of the sample and builds everything the game needs.
 
 ## Requirements
 
-- [Godot 4.7](https://godotengine.org/download)
+- [Godot 4.8](https://godotengine.org/download)
 - Unreal Engine 5.8, installed with the [Epic Games Launcher](https://www.unrealengine.com/download)
 - The **Game Animation Sample** for UE 5.8, free on [Fab](https://www.fab.com)
 - About 4 GB of free disk space for the exported files
@@ -28,7 +28,7 @@ The native extension comes prebuilt in `bin/`.
 5. Run the setup script with the paths to the sample's `.uproject` file and to Godot:
 
    ```powershell
-   .\tools\extract_gasp.ps1 -UnrealProject "<path to>\GameAnimationSample.uproject" -Godot "<path to>\Godot_v4.7-stable_win64.exe"
+   .\tools\extract_gasp.ps1 -UnrealProject "<path to>\GameAnimationSample.uproject" -Godot "<path to>\Godot_v4.8-stable_win64.exe"
    ```
 
    If Unreal is not in `C:\Program Files\Epic Games\UE_5.8`, add `-UnrealEditor "<path to>\UnrealEditor-Cmd.exe"`. If Windows blocks the script, run `Set-ExecutionPolicy -Scope Process Bypass` first in the same window.
@@ -91,7 +91,7 @@ The search is exact: it checks every pose and skips blocks whose bounding box ca
 Headless checks are in `tools/checks/`. Run one after setup:
 
 ```powershell
-& "<path to>\Godot_v4.7-stable_win64.exe" --headless --fixed-fps 60 --path . --script res://tools/checks/test_traversal.gd | Out-Host
+& "<path to>\Godot_v4.8-stable_win64.exe" --headless --fixed-fps 60 --path . --script res://tools/checks/test_traversal.gd | Out-Host
 ```
 
 The `test_*.gd` files cover locomotion, modes, pose search, pops, foot sliding, traversal, ragdoll, physical animation, interactions and foley.

@@ -41,6 +41,9 @@ const RAGDOLL_GATE := 0.3
 ## SMFX_Reverb_Default WetLevel x Gain: the reverb return relative to the source (SM_Reverb has no gain).
 const REVERB_RETURN := 0.11 * 0.4
 
+## Emitted whenever a foley event is triggered (useful for snow/mud footstep particles).
+signal event_played(event: Dictionary)
+
 ## Every event played: {time, tag, preset, side, volume, pitch, source, clip, wave, frame}.
 var events: Array[Dictionary] = []
 ## True: the sample's exact rule. Only the newest player is audible (older ones are blending out and
@@ -480,6 +483,7 @@ func play_event(tag: String, at: Vector3, volume := 1.0, pitch := 1.0, info := {
 		"amplitude": amplitude, "position": at, "side": "", "source": "", "clip": ""}
 	e.merge(info, true)
 	events.append(e)
+	event_played.emit(e)
 	if _log != null:
 		_log.store_line("E %d %d %.4f %s %s %s %.3f %.3f %s %s" % [_frame, Engine.get_frames_drawn(), _clock, tag, e["side"] if e["side"] != "" else "-", e["source"], amplitude, e["pitch"], e["wave"], e["clip"] if e["clip"] != "" else "-"])
 	if not audible or amplitude <= 0.0:
