@@ -10,6 +10,13 @@ uniform float trail_world_size = 20.0;
 uniform float hero_world_size = 5.0;
 uniform float trail_texel_size = 0.0009765625;
 
+// 64-step GPU Footprint Ring-Buffer + high-res 512x256 baked sole heightmaps
+uniform sampler2D fp_data_tex : filter_nearest, repeat_disable;
+uniform int fp_count = 0;
+uniform sampler2D boot_sole_l : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D boot_sole_r : hint_default_black, filter_linear, repeat_disable;
+uniform vec2 boot_print_size = vec2(0.32, 0.155);
+
 // 2D Wave-Equation Ripple buffer (R = current height centered at 0.5)
 uniform sampler2D ripple_tex : hint_default_black, filter_linear, repeat_disable;
 uniform vec2 ripple_center = vec2(0.0);
@@ -61,6 +68,8 @@ float value_noise(vec2 x) {
 	return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
 		mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
 }
+
+#include "res://shaders/snow/footprint_pom.gdshaderinc"
 
 float ridged_noise(vec2 x) {
 	return 1.0 - abs(value_noise(x) * 2.0 - 1.0);
@@ -119,13 +128,15 @@ float hero_mud_detail(vec2 p) {
 }
 
 float trail_height_at_world(vec2 p, float base_h) {
-	vec2 warp = vec2(
+	float raw_c = textureLod(trail_tex, clamp(world_to_trail_uv(p), vec2(0.0), vec2(1.0)), 0.0).b;
+	float warp_damp = 1.0 - smoothstep(0.08, 0.55, raw_c) * 0.80;
+	vec2 warp = (vec2(
 		value_noise(p * 7.2 + vec2(11.3, 4.7)) - 0.5,
 		value_noise(p * 7.2 + vec2(47.1, 29.4)) - 0.5
 	) * 0.048 + vec2(
 		value_noise(p * 18.0 + vec2(3.1, 8.9)) - 0.5,
 		value_noise(p * 18.0 + vec2(19.2, 63.7)) - 0.5
-	) * 0.018;
+	) * 0.018) * warp_damp;
 
 	vec2 uv = world_to_trail_uv(p + warp);
 	vec4 tr = textureLod(trail_tex, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
@@ -172,7 +183,9 @@ void vertex() {
 	v_mud_y = mud_y;
 	float rip_h = sample_ripple(world.xz);
 	float underwater = step(mud_y, water_level + 0.002);
-	float surf_y = max(mud_y, water_level + rip_h * 0.009 * underwater);
+	float is_bank_v = smoothstep(water_level - 0.010, water_level + 0.002, v_base_depth);
+	float water_y = water_level + rip_h * 0.009 * underwater;
+	float surf_y = mix(max(mud_y, water_y), mud_y, is_bank_v * step(mud_y, v_base_depth - 0.003));
 
 	if (patch_level == 1) {
 		vec2 hrel = abs(world.xz - trail_center);
@@ -219,6 +232,9 @@ void fragment() {
 	float trench = 0.0;
 	float rim = 0.0;
 	float raw_compaction = 0.0;
+	vec4 fp_res = vec4(0.0, 0.0, 1.0, 0.0);
+	vec2 fp_slope = vec2(0.0);
+	vec3 v_world = normalize((INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz);
 
 	if (patch_level >= 1) {
 		if (patch_level == 2) {
@@ -244,15 +260,10 @@ void fragment() {
 			dh_dx += ((h_x1 - h_x0) / (2.0 * step_w)) * normal_strength;
 			dh_dz += ((h_z1 - h_z0) / (2.0 * step_w)) * normal_strength;
 
-			if (patch_level == 2) {
-				vec2 t_step = vec2(trail_texel_size * 0.85, 0.0);
-				float bx1 = texture(trail_tex, uv + t_step.xy).b;
-				float bx0 = texture(trail_tex, uv - t_step.xy).b;
-				float bz1 = texture(trail_tex, uv + t_step.yx).b;
-				float bz0 = texture(trail_tex, uv - t_step.yx).b;
-				float tread_w = 2.0 * t_step.x * trail_world_size;
-				dh_dx += (-(bx1 - bx0) / tread_w) * 0.026;
-				dh_dz += (-(bz1 - bz0) / tread_w) * 0.026;
+			if (fp_count > 0) {
+				fp_res = eval_footprints_pom(p, v_world, sun_dir, fp_slope);
+				dh_dx += fp_slope.x * 1.95;
+				dh_dz += fp_slope.y * 1.95;
 			}
 		}
 	}
@@ -278,8 +289,9 @@ void fragment() {
 		mud_nrm = mix(mud_nrm, w_nrm, steep);
 	}
 
-	// Puddle mask + capillary wet mud shoreline
-	float water_depth = water_level - v_mud_y;
+	// Puddle mask + capillary wet mud shoreline (prevent damp-bank footprints from flooding like mirrors unless terrain itself is a puddle)
+	float bank_fp = clamp(max(fp_res.x, raw_compaction * 0.75) * smoothstep(water_level - 0.010, water_level + 0.002, v_base_depth), 0.0, 1.0);
+	float water_depth = water_level - mix(v_mud_y, v_base_depth, bank_fp);
 	float is_water = smoothstep(-0.0015, 0.0035, water_depth);
 	float wet_shore = 1.0 - smoothstep(0.0, 0.055, max(0.0, -water_depth));
 	float track = smoothstep(0.06, 0.68, max(trench, raw_compaction * 0.75)) * 0.92;
@@ -297,6 +309,18 @@ void fragment() {
 	mud_rough_final = mix(mud_rough_final, 0.90, turf * 0.80);
 	float mud_spec = mix(0.35, 0.62, wetness) * (1.0 - turf * 0.45);
 	float mud_ao = 1.0 - track * 0.35 - canopy * 0.25;
+
+	float sole_mask = fp_res.x;
+	float sole_lug = fp_res.y;
+	float sole_vis = fp_res.z;
+	float lug_press = sole_mask * smoothstep(0.42, 0.92, sole_lug);
+	float deep_pool = sole_mask * smoothstep(0.75, 0.96, sole_lug);
+	mud_lit = mix(mud_lit, mud_col * 0.22, lug_press * 0.65);
+	mud_lit *= mix(0.44, 1.0, sole_vis);
+	mud_rough_final = mix(mud_rough_final, 0.06, lug_press * 0.85);
+	mud_rough_final = mix(mud_rough_final, 0.032, deep_pool * 0.75);
+	mud_spec = mix(mud_spec, 0.74, lug_press);
+	mud_ao -= sole_mask * (0.12 + 0.24 * sole_lug);
 
 	// 2D Wave-Equation Ripple Normal for opaque Forward+ SSR water reflections
 	float step_r = 1.4 * ripple_world_size * ripple_texel_size;

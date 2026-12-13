@@ -13,7 +13,7 @@ void fragment() {
 	float raw = texture(raw_trail_tex, UV).r;
 	float compaction = texture(raw_trail_tex, UV).b;
 
-	float t1 = 1.35 * texel_size;
+	float t1 = 0.95 * texel_size;
 	float trench = raw * 0.36;
 	trench += texture(raw_trail_tex, UV + vec2( t1,  0.0)).r * 0.11;
 	trench += texture(raw_trail_tex, UV + vec2(-t1,  0.0)).r * 0.11;
@@ -24,9 +24,9 @@ void fragment() {
 	trench += texture(raw_trail_tex, UV + vec2( t1, -t1)).r * 0.05;
 	trench += texture(raw_trail_tex, UV + vec2(-t1, -t1)).r * 0.05;
 
-	float r1 = 3.2 * texel_size;
-	float r2 = 7.0 * texel_size;
-	float d2 = 5.0 * texel_size;
+	float r1 = 5.0 * texel_size;
+	float r2 = 11.0 * texel_size;
+	float d2 = 8.0 * texel_size;
 	float wide = raw * 0.14;
 	wide += texture(raw_trail_tex, UV + vec2( r1,  0.0)).r * 0.10;
 	wide += texture(raw_trail_tex, UV + vec2(-r1,  0.0)).r * 0.10;

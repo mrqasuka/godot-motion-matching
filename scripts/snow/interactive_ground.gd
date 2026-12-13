@@ -49,10 +49,10 @@ const BODY_PARTS := [
 ]
 const HEAD_LENGTH := 0.18
 
-@export var hero_world_size := 5.0
-@export var hero_subdivisions := 320
+@export var hero_world_size := 5.5
+@export var hero_subdivisions := 440
 @export var trail_world_size := 20.0
-@export var trail_resolution := 1024
+@export var trail_resolution := 2048
 @export var patch_subdivisions := 256
 @export var road_snow_y := 0.075
 @export var recovery_rate := 0.0
@@ -97,6 +97,12 @@ var _boot_tex_l: Texture2D
 var _boot_tex_r: Texture2D
 var _disc_tex: ImageTexture
 
+const MAX_FOOTPRINTS := 64
+var _fp_img: Image
+var _fp_tex: ImageTexture
+var _fp_write_idx := 0
+var _fp_count := 0
+
 var _grid_step := 0.0
 var _snapped_center := Vector2.ZERO
 var _has_center := false
@@ -120,6 +126,9 @@ func _ready() -> void:
 	_boot_tex_l = load(GEAR_TEX_DIR + "boot_sole_l.png") if ResourceLoader.exists(GEAR_TEX_DIR + "boot_sole_l.png") else _make_boot_texture(false)
 	_boot_tex_r = load(GEAR_TEX_DIR + "boot_sole_r.png") if ResourceLoader.exists(GEAR_TEX_DIR + "boot_sole_r.png") else _make_boot_texture(true)
 	_disc_tex = _make_soft_disc_texture()
+	_fp_img = Image.create_empty(MAX_FOOTPRINTS, 2, false, Image.FORMAT_RGBAF)
+	_fp_img.fill(Color(0.0, 0.0, 0.0, 0.0))
+	_fp_tex = ImageTexture.create_from_image(_fp_img)
 	_part_prev.resize(BODY_PARTS.size())
 	_part_prev.fill(Vector2.INF)
 
@@ -272,6 +281,11 @@ func _create_ground_shader_material(level: int) -> ShaderMaterial:
 	m.set_shader_parameter("trail_world_size", trail_world_size)
 	m.set_shader_parameter("hero_world_size", hero_world_size)
 	m.set_shader_parameter("trail_texel_size", 1.0 / float(trail_resolution))
+	m.set_shader_parameter("fp_data_tex", _fp_tex)
+	m.set_shader_parameter("fp_count", _fp_count)
+	m.set_shader_parameter("boot_sole_l", _boot_tex_l)
+	m.set_shader_parameter("boot_sole_r", _boot_tex_r)
+	m.set_shader_parameter("boot_print_size", PRINT_SIZE)
 	if is_mud_mode:
 		if not _ripple_vps.is_empty():
 			m.set_shader_parameter("ripple_tex", _ripple_vps[0].get_texture())
@@ -306,8 +320,8 @@ func _build_clipmap_meshes() -> void:
 	_hero_mesh.name = "HeroPatch"
 	_hero_mesh.mesh = hero_plane
 	_hero_mesh.position = Vector3.ZERO
-	# Real displaced self-shadowing on the 2 cm HeroPatch!
-	_hero_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	# Real displaced self-shadowing on Snow HeroPatch; off in Mud so flat puddles never show a 5.5m patch shadow edge
+	_hero_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if is_mud_mode else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	_hero_mesh.material_override = _hero_mat
 	_hero_mesh.custom_aabb = AABB(
 		Vector3(-hero_world_size * 0.5, -0.5, -hero_world_size * 0.5),
@@ -603,6 +617,13 @@ func _try_stamp_foot(foot_pos: Vector3, ball_pos: Vector3, side: int, strength: 
 	var angle := dir.angle() if dir.length_squared() > 0.0001 else 0.0
 	var tex := _boot_tex_l if side == 0 else _boot_tex_r
 	_queue_world_mark(center, angle, PRINT_SIZE, tex, strength)
+
+	var gait_bias := 0.0
+	if not (force and strength > 1.05) and is_instance_valid(follow_target) and follow_target is Player:
+		var spd := (follow_target as Player).character.speed_2d()
+		gait_bias = clampf((spd - 220.0) / 350.0, -0.15, 0.40)
+	_record_footprint_ring(center, angle, side, strength, gait_bias)
+
 	_last_stamp_time[side] = _clock
 	_last_stamp_pos[side] = center
 	_foot_ready[side] = false
@@ -610,6 +631,22 @@ func _try_stamp_foot(foot_pos: Vector3, ball_pos: Vector3, side: int, strength: 
 		queue_ripple_impulse(center, 0.24, clampf(strength * 0.95, 0.4, 1.25))
 	foot_stamped.emit(Vector3(center.x, road_snow_y, center.y), side, fwd, strength)
 	return true
+
+
+func _record_footprint_ring(center: Vector2, angle: float, side: int, strength: float, gait_bias: float) -> void:
+	if _fp_img == null or _fp_tex == null:
+		return
+	var ca := cos(angle)
+	var sa := sin(angle)
+	var seed := fposmod(_clock * 1.6180339 + float(_fp_write_idx) * 0.37, 1.0)
+	_fp_img.set_pixel(_fp_write_idx, 0, Color(center.x, center.y, ca, sa))
+	_fp_img.set_pixel(_fp_write_idx, 1, Color(float(side), strength, gait_bias, seed))
+	_fp_write_idx = (_fp_write_idx + 1) % MAX_FOOTPRINTS
+	_fp_count = mini(_fp_count + 1, MAX_FOOTPRINTS)
+	_fp_tex.update(_fp_img)
+	for mat: ShaderMaterial in [_hero_mat, _mid_mat]:
+		if mat != null:
+			mat.set_shader_parameter("fp_count", _fp_count)
 
 
 func queue_ripple_impulse(world_xz: Vector2, radius_m: float, strength: float) -> void:
@@ -710,6 +747,14 @@ func clear_trails() -> void:
 	_last_stamp_pos = [Vector2(INF, INF), Vector2(INF, INF)]
 	_foot_ready = [false, false]
 	_last_slide_emit_pos = Vector2(INF, INF)
+	_fp_write_idx = 0
+	_fp_count = 0
+	if _fp_img != null and _fp_tex != null:
+		_fp_img.fill(Color(0.0, 0.0, 0.0, 0.0))
+		_fp_tex.update(_fp_img)
+	for mat: ShaderMaterial in [_hero_mat, _mid_mat]:
+		if mat != null:
+			mat.set_shader_parameter("fp_count", 0)
 
 
 func get_trail_texture() -> ViewportTexture:

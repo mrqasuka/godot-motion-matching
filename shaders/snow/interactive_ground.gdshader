@@ -10,6 +10,13 @@ uniform float trail_world_size = 20.0;
 uniform float hero_world_size = 5.0;
 uniform float trail_texel_size = 0.0009765625;
 
+// 64-step GPU Footprint Ring-Buffer + high-res 512x256 baked sole heightmaps
+uniform sampler2D fp_data_tex : filter_nearest, repeat_disable;
+uniform int fp_count = 0;
+uniform sampler2D boot_sole_l : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D boot_sole_r : hint_default_black, filter_linear, repeat_disable;
+uniform vec2 boot_print_size = vec2(0.32, 0.155);
+
 // Forest snow heightfield (R = snow height, G = canopy shade 0..1) over base_rect = (x0, z0, size_x, size_z)
 uniform sampler2D base_height : hint_default_black, filter_linear, repeat_disable;
 uniform vec4 base_rect = vec4(0.0, 0.0, 0.0, 0.0);
@@ -70,6 +77,8 @@ float value_noise(vec2 x) {
 	return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
 		mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
 }
+
+#include "res://shaders/snow/footprint_pom.gdshaderinc"
 
 float ridged_noise(vec2 x) {
 	return 1.0 - abs(value_noise(x) * 2.0 - 1.0);
@@ -159,14 +168,16 @@ float hero_snow_detail(vec2 p) {
 }
 
 float trail_height_at_world(vec2 p, float base_h) {
-	// Domain warp breaks smooth boot ovals into jagged, collapsed snow walls
-	vec2 warp = vec2(
+	// Keep outer displaced snow rim walls chunky/jagged while keeping interior boot welt silhouette crisp
+	float raw_c = textureLod(trail_tex, clamp(world_to_trail_uv(p), vec2(0.0), vec2(1.0)), 0.0).b;
+	float warp_damp = 1.0 - smoothstep(0.08, 0.55, raw_c) * 0.80;
+	vec2 warp = (vec2(
 		value_noise(p * 6.8 + vec2(11.3, 4.7)) - 0.5,
 		value_noise(p * 6.8 + vec2(47.1, 29.4)) - 0.5
 	) * 0.065 + vec2(
 		value_noise(p * 17.5 + vec2(3.1, 8.9)) - 0.5,
 		value_noise(p * 17.5 + vec2(19.2, 63.7)) - 0.5
-	) * 0.026;
+	) * 0.026) * warp_damp;
 
 	vec2 uv = world_to_trail_uv(p + warp);
 	vec4 tr = textureLod(trail_tex, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
@@ -242,6 +253,9 @@ void fragment() {
 	float trench = 0.0;
 	float rim = 0.0;
 	float raw_compaction = 0.0;
+	vec4 fp_res = vec4(0.0, 0.0, 1.0, 0.0);
+	vec2 fp_slope = vec2(0.0);
+	vec3 v_world = normalize((INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz);
 
 	if (base_rect.z > 0.001 && base_rect.w > 0.001) {
 		vec2 bh_step = vec2(0.25, 0.0);
@@ -283,15 +297,10 @@ void fragment() {
 			dh_dx += ((h_x1 - h_x0) / (2.0 * step_w)) * normal_strength;
 			dh_dz += ((h_z1 - h_z0) / (2.0 * step_w)) * normal_strength;
 
-			if (patch_level == 2) {
-				vec2 t_step = vec2(trail_texel_size * 0.85, 0.0);
-				float bx1 = texture(trail_tex, uv + t_step.xy).b;
-				float bx0 = texture(trail_tex, uv - t_step.xy).b;
-				float bz1 = texture(trail_tex, uv + t_step.yx).b;
-				float bz0 = texture(trail_tex, uv - t_step.yx).b;
-				float tread_w = 2.0 * t_step.x * trail_world_size;
-				dh_dx += (-(bx1 - bx0) / tread_w) * 0.032;
-				dh_dz += (-(bz1 - bz0) / tread_w) * 0.032;
+			if (fp_count > 0) {
+				fp_res = eval_footprints_pom(p, v_world, sun_dir, fp_slope);
+				dh_dx += fp_slope.x * 1.45;
+				dh_dz += fp_slope.y * 1.45;
 			}
 		}
 	}
@@ -349,14 +358,23 @@ void fragment() {
 	}
 
 	float base_rough = texture(snow_rough, uv1).r;
+	float sole_mask = fp_res.x;
+	float sole_lug = fp_res.y;
+	float sole_vis = fp_res.z;
+	float lug_press = sole_mask * smoothstep(0.44, 0.92, sole_lug);
+
+	ALBEDO = mix(ALBEDO, trodden_color * 0.84, lug_press * 0.55);
+	ALBEDO *= mix(0.50, 1.0, sole_vis);
+
 	ROUGHNESS = mix(mix(base_rough, 0.58, track), 0.34, slush_mix);
+	ROUGHNESS = mix(ROUGHNESS, 0.34, lug_press * 0.72);
 	SPECULAR = mix(0.45, 0.60, track * 0.4 + rim_mask * 0.25);
-	AO = 1.0 - canopy * 0.25 - track * 0.26;
+	SPECULAR = mix(SPECULAR, 0.70, lug_press);
+	AO = 1.0 - canopy * 0.25 - track * 0.26 - sole_mask * (0.12 + 0.24 * sole_lug);
 	SSS_STRENGTH = sss_strength * (1.0 - track * 0.40);
 	BACKLIGHT = vec3(0.10, 0.16, 0.26) * rim_mask;
 
 	// Sun-aligned circular micro-facet ice crystal glitter
-	vec3 v_world = normalize((INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz);
 	vec3 half_vec = normalize(normalize(sun_dir) + v_world);
 	vec2 sp_uv = p * 145.0;
 	vec2 sp_cell = floor(sp_uv);
