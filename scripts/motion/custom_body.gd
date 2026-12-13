@@ -1,6 +1,7 @@
 # Shows another character in Manny's place. Manny keeps running everything (clips, retarget, foot
-# placement, ragdoll) with his meshes hidden. A RetargetModifier3D, kept last on his skeleton, copies
-# each bone's model-space turn from its rest onto the body's skeleton by bone name.
+# placement, ragdoll) with his meshes hidden. A SkeletonModifier3D, kept last on his skeleton, copies
+# each bone's model-space rotation delta from its rest onto the body's skeleton by bone name, while
+# preserving the body's own bone lengths and proportions (only root/pelvis translate).
 #
 # The body needs UE5 mannequin bone names; its bone axes, bind pose (T or A) and size may differ.
 # Bones Manny lacks (a cape's chains) follow their parent and swing as springs (SpringBoneSimulator3D).
@@ -12,7 +13,7 @@ class_name CustomBody
 extends RefCounted
 
 ## Bones are swung toward this child when they have several (else the one non-twist child).
-const AIM_CHILD := {"pelvis": "spine_01", "spine_05": "neck_01", "hand": "middle_metacarpal"}
+const AIM_CHILD := {"pelvis": "spine_01", "spine_03": "neck_01", "spine_05": "neck_01", "hand": "middle_metacarpal"}
 
 
 ## Puts the body at `path` on Manny (manny_body: what Mannequin.instantiate() returned).
@@ -60,7 +61,7 @@ static func attach(manny_body: Node3D, path: String) -> Skeleton3D:
 	for b in order:
 		var p := bs.get_bone_parent(b)
 		var local := bs.get_bone_rest(b).basis.orthonormalized()
-		G[b] = (turn * W[b].basis.orthonormalized()) if p < 0 else G[p] * local
+		G[b] = (turn * W[b].basis.orthonormalized()) if (p < 0 or bs.get_bone_name(b) == "head") else G[p] * local
 		var c := _aim_child(bs, b, extra)
 		if c >= 0:
 			var to_child := G[b] * bs.get_bone_rest(c).origin
@@ -101,27 +102,108 @@ static func attach(manny_body: Node3D, path: String) -> Skeleton3D:
 	bs.reset_bone_poses()
 	bs.motion_scale = ms.motion_scale
 
-	var profile := SkeletonProfile.new()
-	profile.bone_size = order.size()
-	for i in order.size():
-		profile.set_bone_name(i, bs.get_bone_name(order[i]))
 	_add_springs(bs, extra, body_scale)
-	var modifier := RetargetModifier3D.new()
+	var modifier := _CopyPoseModifier.new()
 	modifier.name = "CustomBody_" + path.get_file().get_basename()
 	modifier.set_meta("body_path", path)
-	modifier.profile = profile
 	bs.get_parent().remove_child(bs)
 	body.free()
 	bs.name = "Body"
 	bs.transform = Transform3D.IDENTITY
 	modifier.add_child(bs)
 	ms.add_child(modifier)
+	modifier.setup(ms, bs)
 	# Last modifier, so it copies the final pose (after the retarget, feet and ragdoll).
 	ms.child_entered_tree.connect(func(_c: Node) -> void: _keep_last.call_deferred(ms, modifier))
 	for c in ms.get_children():
 		if c is MeshInstance3D:
 			(c as MeshInstance3D).visible = false
 	return bs
+
+
+## Proportion-preserving model-space rotation retargeter: copies every matched bone's model-space
+## rotation change from Manny's rest onto the custom body (so skipped bones like spine_04/spine_05
+## or neck_02 never lose rotation), while keeping every child bone's own rest offset (only root and
+## pelvis copy Manny's translation delta).
+class _CopyPoseModifier extends SkeletonModifier3D:
+	var target: Skeleton3D
+	var _order: PackedInt32Array
+	var _parent: PackedInt32Array
+	var _src_bone: PackedInt32Array
+	var _src_rest_g_inv: Array[Basis] = []
+	var _tgt_rest_g: Array[Basis] = []
+	var _tgt_root := -1
+	var _src_root := -1
+	var _tgt_root_rest := Vector3.ZERO
+	var _src_root_rest := Vector3.ZERO
+	var _tgt_pelvis := -1
+	var _src_pelvis := -1
+	var _tgt_pelvis_rest := Vector3.ZERO
+	var _src_pelvis_rest := Vector3.ZERO
+	var _g_basis: Array[Basis] = []
+	var _g_origin: Array[Vector3] = []
+
+	func setup(ms: Skeleton3D, bs: Skeleton3D) -> void:
+		target = bs
+		var n := bs.get_bone_count()
+		_order = CustomBody._order(bs)
+		_parent.resize(n)
+		_src_bone.resize(n)
+		_src_rest_g_inv.resize(n)
+		_tgt_rest_g.resize(n)
+		_g_basis.resize(n)
+		_g_origin.resize(n)
+		for b in n:
+			_parent[b] = bs.get_bone_parent(b)
+			var bn := bs.get_bone_name(b)
+			var mb := ms.find_bone(bn)
+			_src_bone[b] = mb
+			_tgt_rest_g[b] = bs.get_bone_global_rest(b).basis.orthonormalized()
+			if mb >= 0:
+				_src_rest_g_inv[b] = ms.get_bone_global_rest(mb).basis.orthonormalized().inverse()
+			else:
+				_src_rest_g_inv[b] = Basis.IDENTITY
+		_tgt_root = bs.get_parentless_bones()[0]
+		_src_root = ms.find_bone(bs.get_bone_name(_tgt_root))
+		if _src_root >= 0:
+			_tgt_root_rest = bs.get_bone_global_rest(_tgt_root).origin
+			_src_root_rest = ms.get_bone_global_rest(_src_root).origin
+		_tgt_pelvis = bs.find_bone("pelvis")
+		_src_pelvis = ms.find_bone("pelvis")
+		if _tgt_pelvis >= 0 and _src_pelvis >= 0:
+			_tgt_pelvis_rest = bs.get_bone_global_rest(_tgt_pelvis).origin
+			_src_pelvis_rest = ms.get_bone_global_rest(_src_pelvis).origin
+
+	func _process_modification_with_delta(_delta: float) -> void:
+		var ms := get_skeleton()
+		if ms == null or target == null:
+			return
+		for b in _order:
+			var p := _parent[b]
+			var mb := _src_bone[b]
+			var rest := target.get_bone_rest(b)
+			if mb >= 0:
+				var mp := ms.get_bone_global_pose(mb)
+				var delta_rot := mp.basis.orthonormalized() * _src_rest_g_inv[b]
+				var g_b := (delta_rot * _tgt_rest_g[b]).orthonormalized()
+				var l_b := g_b if p < 0 else (_g_basis[p].inverse() * g_b).orthonormalized()
+				target.set_bone_pose_rotation(b, l_b.get_rotation_quaternion())
+				_g_basis[b] = g_b
+				if b == _tgt_root and _src_root >= 0:
+					var g_pos := _tgt_root_rest + (mp.origin - _src_root_rest)
+					target.set_bone_pose_position(b, g_pos)
+					_g_origin[b] = g_pos
+				elif b == _tgt_pelvis and _src_pelvis >= 0:
+					var g_pos := _tgt_pelvis_rest + (mp.origin - _src_pelvis_rest)
+					var l_pos := g_pos if p < 0 else _g_basis[p].inverse() * (g_pos - _g_origin[p])
+					target.set_bone_pose_position(b, l_pos)
+					_g_origin[b] = g_pos
+				else:
+					target.set_bone_pose_position(b, rest.origin)
+					_g_origin[b] = rest.origin if p < 0 else _g_origin[p] + _g_basis[p] * rest.origin
+			else:
+				_g_basis[b] = rest.basis.orthonormalized() if p < 0 else (_g_basis[p] * rest.basis.orthonormalized()).orthonormalized()
+				_g_origin[b] = rest.origin if p < 0 else _g_origin[p] + _g_basis[p] * rest.origin
 
 
 static func _keep_last(ms: Skeleton3D, modifier: Node) -> void:

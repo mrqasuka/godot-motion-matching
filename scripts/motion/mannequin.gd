@@ -21,7 +21,9 @@ static var use_clip_rest := true
 ## Characters that can be shown in Manny's place (CustomBody); B cycles Manny and the ones in the
 ## project. They are your own glTFs with UE5 bone names and are not in the repository.
 ## For example "res://assets/my_character/my_character.glb".
-const BODY_MESHES: Array[String] = []
+const BODY_MESHES: Array[String] = [
+	"res://assets/soldier/soldier.glb",
+]
 ## The character shown in Manny's place at start (the first body found), or "" to show Manny.
 static var body_mesh: String = _first_body()
 
