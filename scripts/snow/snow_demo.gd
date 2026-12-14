@@ -14,6 +14,7 @@ const SNOW_SPINDRIFT := preload("res://scripts/snow/snow_spindrift.gd")
 const SNOW_PARTICLES := preload("res://scripts/snow/snow_particles.gd")
 const GRADE_SHADER := preload("res://shaders/snow/cinematic_grade.gdshader")
 const MANNEQUIN_GEAR := preload("res://scripts/snow/mannequin_gear.gd")
+const CHARACTER_WEATHERING := preload("res://scripts/snow/character_weathering.gd")
 
 const TEX := "res://assets/snow_forest/textures/"
 
@@ -33,6 +34,7 @@ var snowfall: SNOW_FALL
 var spindrift: SNOW_SPINDRIFT
 var particles: SNOW_PARTICLES
 var player: Player
+var weathering: CHARACTER_WEATHERING
 
 var _world_env: WorldEnvironment
 var _pano_sky: Sky
@@ -78,7 +80,7 @@ func _ready() -> void:
 
 
 func _process(dt: float) -> void:
-	if not _gear_mats.is_empty() and player != null and is_instance_valid(player.character):
+	if weathering == null and not _gear_mats.is_empty() and player != null and is_instance_valid(player.character):
 		var gy := player.character.global_position.y
 		for gm: ShaderMaterial in _gear_mats:
 			gm.set_shader_parameter("ground_y", gy)
@@ -118,6 +120,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				ground.clear_trails()
 				if particles != null:
 					particles.clear_dynamic_chunks()
+				if weathering != null:
+					weathering.reset_weathering()
 				get_viewport().set_input_as_handled()
 
 
@@ -206,13 +210,13 @@ func _setup_quality() -> void:
 		return
 	var vp := get_viewport()
 	vp.use_taa = false
-	vp.msaa_3d = Viewport.MSAA_4X
-	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	vp.msaa_3d = Viewport.MSAA_2X
+	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 	vp.use_debanding = true
 	RenderingServer.directional_shadow_atlas_set_size(4096, true)
-	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_ULTRA, false, 0.5, 3, 50.0, 300.0)
-	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_HIGH, false, 0.5, 4, 50.0, 300.0)
-	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_ULTRA)
+	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_MEDIUM, true, 0.5, 2, 50.0, 260.0)
+	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_MEDIUM, true, 0.5, 3, 50.0, 260.0)
+	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 
 
 func _setup_ground_and_player() -> void:
@@ -256,6 +260,27 @@ func _setup_forest_and_atmosphere() -> void:
 	add_child(particles)
 	particles.bind_to_player(player, ground.road_snow_y)
 	particles.bind_to_ground(ground)
+
+	weathering = CHARACTER_WEATHERING.new()
+	weathering.name = "CharacterWeathering"
+	weathering.mode_hint = "snow"
+	weathering.ground = ground
+	weathering.snow_particles = particles
+	weathering.surface_sampler = func(_x: float, _z: float) -> Dictionary:
+		return {
+			"snow": 1.0,
+			"mud": 0.0,
+			"gravel": 0.0,
+			"height": ground.road_snow_y,
+			"bank_y": 0.0,
+			"in_water": false,
+			"water_depth": 0.0,
+			"sheltered": false,
+		}
+	weathering.snowfall_active_getter = func() -> bool:
+		return snowfall != null and snowfall.visible
+	weathering.set_fallback_gear_mats(_gear_mats)
+	player.add_component(weathering)
 
 
 func _setup_boot_cam() -> void:
@@ -329,6 +354,7 @@ func _setup_hud() -> void:
 	_debug_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_debug_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
 	_debug_rect.texture = ground.get_trail_texture()
+	_debug_rect.material = INTERACTIVE_GROUND.create_debug_trail_material()
 	vbox.add_child(_debug_rect)
 
 	_refresh_hud_text()

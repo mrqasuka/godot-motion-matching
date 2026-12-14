@@ -246,24 +246,26 @@ void fragment() {
 		float ef = edge_fade(uv);
 		if (ef > 0.001) {
 			vec4 tr = texture(trail_tex, uv);
-			trench = tr.r * ef;
-			float rim_raw = pow(clamp(tr.g - tr.r * 0.72, 0.0, 1.0), rim_power) * ef;
-			float above_water = smoothstep(-0.012, 0.010, v_base_depth - water_level);
-			rim = rim_raw * mix(1.0, clod_crust(p), rim_chunkiness) * above_water;
-			raw_compaction = tr.b * ef;
+			float tr_active = max(tr.r, max(tr.g, tr.b));
+			if (tr_active > 0.002) {
+				trench = tr.r * ef;
+				float rim_raw = pow(clamp(tr.g - tr.r * 0.72, 0.0, 1.0), rim_power) * ef;
+				float above_water = smoothstep(-0.012, 0.010, v_base_depth - water_level);
+				rim = rim_raw * mix(1.0, clod_crust(p), rim_chunkiness) * above_water;
+				raw_compaction = tr.b * ef;
 
-			float step_w = 1.15 * trail_world_size * trail_texel_size;
-			float h_x1 = trail_height_at_world(p + vec2(step_w, 0.0), v_base_depth);
-			float h_x0 = trail_height_at_world(p - vec2(step_w, 0.0), v_base_depth);
-			float h_z1 = trail_height_at_world(p + vec2(0.0, step_w), v_base_depth);
-			float h_z0 = trail_height_at_world(p - vec2(0.0, step_w), v_base_depth);
-			dh_dx += ((h_x1 - h_x0) / (2.0 * step_w)) * normal_strength;
-			dh_dz += ((h_z1 - h_z0) / (2.0 * step_w)) * normal_strength;
+				float step_w = 1.15 * trail_world_size * trail_texel_size;
+				float h_c = trail_height_at_world(p, v_base_depth);
+				float h_x1 = trail_height_at_world(p + vec2(step_w, 0.0), v_base_depth);
+				float h_z1 = trail_height_at_world(p + vec2(0.0, step_w), v_base_depth);
+				dh_dx += ((h_x1 - h_c) / step_w) * normal_strength;
+				dh_dz += ((h_z1 - h_c) / step_w) * normal_strength;
 
-			if (fp_count > 0) {
-				fp_res = eval_footprints_pom(p, v_world, sun_dir, fp_slope);
-				dh_dx += fp_slope.x * 1.95;
-				dh_dz += fp_slope.y * 1.95;
+				if (fp_count > 0) {
+					fp_res = eval_footprints_pom(p, v_world, sun_dir, fp_slope);
+					dh_dx += fp_slope.x * 2.15;
+					dh_dz += fp_slope.y * 2.15;
+				}
 			}
 		}
 	}
@@ -322,27 +324,41 @@ void fragment() {
 	mud_spec = mix(mud_spec, 0.74, lug_press);
 	mud_ao -= sole_mask * (0.12 + 0.24 * sole_lug);
 
-	// 2D Wave-Equation Ripple Normal for opaque Forward+ SSR water reflections
-	float step_r = 1.4 * ripple_world_size * ripple_texel_size;
-	float rx1 = sample_ripple(p + vec2(step_r, 0.0));
-	float rx0 = sample_ripple(p - vec2(step_r, 0.0));
-	float rz1 = sample_ripple(p + vec2(0.0, step_r));
-	float rz0 = sample_ripple(p - vec2(0.0, step_r));
-	float breeze_x = cos(p.x * 11.0 + TIME * 1.4) * sin(p.y * 8.0 - TIME * 1.1) * 0.008;
-	float breeze_z = sin(p.y * 10.0 - TIME * 1.2) * cos(p.x * 9.0 + TIME * 1.5) * 0.008;
-	float r_dx = ((rx1 - rx0) / (2.0 * step_r)) * ripple_normal_strength * 0.015 + breeze_x;
-	float r_dz = ((rz1 - rz0) / (2.0 * step_r)) * ripple_normal_strength * 0.015 + breeze_z;
-	vec3 n_water_world = normalize(vec3(-r_dx, 1.0, -r_dz));
+	// Water seepage pooling strictly deep inside depressed wet mud boot cavities
+	float fp_pool = smoothstep(0.46, 0.84, trench * (0.72 + 0.28 * value_noise(p * 18.0))) * (1.0 - rim_mask) * (0.50 + 0.50 * wetness);
+	fp_pool = max(fp_pool, deep_pool * 0.80);
+	float w_mask = max(is_water, fp_pool * 0.78);
 
-	vec3 water_col = mix(mud_lit * 0.65, vec3(0.042, 0.036, 0.026), smoothstep(0.0, 0.035, water_depth));
+	// 2D Wave-Equation Ripple Normal (skipped on dry pixels for GPU savings)
+	vec3 n_water_world = vec3(0.0, 1.0, 0.0);
+	if (is_water > 0.01) {
+		float step_r = 1.4 * ripple_world_size * ripple_texel_size;
+		float rx1 = sample_ripple(p + vec2(step_r, 0.0));
+		float rx0 = sample_ripple(p - vec2(step_r, 0.0));
+		float rz1 = sample_ripple(p + vec2(0.0, step_r));
+		float rz0 = sample_ripple(p - vec2(0.0, step_r));
+		float breeze_x = cos(p.x * 11.0 + TIME * 1.4) * sin(p.y * 8.0 - TIME * 1.1) * 0.004;
+		float breeze_z = sin(p.y * 10.0 - TIME * 1.2) * cos(p.x * 9.0 + TIME * 1.5) * 0.004;
+		float r_dx = ((rx1 - rx0) / (2.0 * step_r)) * ripple_normal_strength * 0.042 + breeze_x;
+		float r_dz = ((rz1 - rz0) / (2.0 * step_r)) * ripple_normal_strength * 0.042 + breeze_z;
+		n_water_world = normalize(vec3(-r_dx, 1.0, -r_dz));
+	} else if (fp_pool > 0.05) {
+		float sx = (value_noise(p * 34.0 + vec2(0.2, 0.0)) - value_noise(p * 34.0)) * 0.12;
+		float sz = (value_noise(p * 34.0 + vec2(0.0, 0.2)) - value_noise(p * 34.0)) * 0.12;
+		n_water_world = normalize(vec3(-sx, 1.0, -sz));
+	}
 
-	vec3 final_n_world = normalize(mix(n_mud_world, n_water_world, is_water));
+	vec3 water_col = mix(mud_lit * 0.56, vec3(0.028, 0.022, 0.016), smoothstep(0.0, 0.035, max(water_depth, fp_pool * 0.022)));
+
+	vec3 final_n_world = normalize(mix(n_mud_world, n_water_world, w_mask));
 	NORMAL = normalize((VIEW_MATRIX * vec4(final_n_world, 0.0)).xyz);
 	NORMAL_MAP = mud_nrm;
-	NORMAL_MAP_DEPTH = mix(1.45 - wetness * 0.45, 0.0, is_water);
+	NORMAL_MAP_DEPTH = mix(1.45 - wetness * 0.45, 0.04, w_mask);
 
-	ALBEDO = mix(mud_lit, water_col, is_water);
-	ROUGHNESS = mix(mud_rough_final, 0.016, is_water);
-	SPECULAR = mix(mud_spec, 0.68, is_water);
-	AO = mix(mud_ao, 1.0, is_water);
+	ALBEDO = mix(mud_lit, water_col, w_mask);
+	ROUGHNESS = mix(mud_rough_final, mix(0.052, 0.016, is_water), w_mask);
+	SPECULAR = mix(mud_spec, 0.68, w_mask);
+	CLEARCOAT = clamp(max(wetness * (1.0 - turf * 0.85) * 0.36, w_mask * 0.92), 0.0, 1.0);
+	CLEARCOAT_ROUGHNESS = mix(0.22, 0.035, w_mask);
+	AO = mix(mud_ao, 1.0, w_mask);
 }

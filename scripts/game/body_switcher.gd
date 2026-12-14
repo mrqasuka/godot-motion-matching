@@ -3,6 +3,8 @@
 # Player.add_component().
 extends Node
 
+signal body_switched(path: String)
+
 var player
 var _button := Button.new()
 
@@ -31,8 +33,10 @@ func on_key(event: InputEventKey) -> bool:
 ## Shows the next body (Manny, then each of Mannequin.BODY_MESHES) on the player; the NPC stays Manny.
 func toggle() -> void:
 	var bodies: Array = [""] + Mannequin.available_bodies()
-	set_body(player, bodies[(bodies.find(_shown(player)) + 1) % bodies.size()])
+	var next_path: String = bodies[(bodies.find(_shown(player)) + 1) % bodies.size()]
+	set_body(player, next_path)
 	_update_text()
+	body_switched.emit(next_path)
 
 
 ## Shows the body at `path` ("" for Manny); a body is attached the first time it is shown.

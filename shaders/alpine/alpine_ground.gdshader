@@ -82,6 +82,7 @@ varying vec3 v_world_pos;
 varying float v_canopy;
 varying float v_base_depth;
 varying float v_surf_y_raw;
+varying vec3 v_rut_info; // xy = analytical rut slope (dh_dx, dh_dz), z = rut_mask
 
 float hash21(vec2 p) {
 	vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -172,49 +173,59 @@ vec4 splat_at(vec2 world_xz) {
 	return textureLod(splat_map, suv, 0.0);
 }
 
-// Evaluates closest distance and signed lateral offset to main road & spur polylines
-vec2 road_polyline_dist(vec2 p) {
+// Evaluates closest distance, signed lateral offset, and cumulative arc length along main road & spur polylines
+vec3 road_polyline_dist(vec2 p) {
 	float best_d = 1e6;
 	float best_s = 0.0;
+	float best_along = 0.0;
+	float acc_len = 0.0;
 	for (int i = 0; i < 9; i++) {
 		vec2 a = road_pts[i];
 		vec2 b = road_pts[i + 1];
 		vec2 ab = b - a;
 		float len2 = dot(ab, ab);
+		float seg_len = sqrt(max(len2, 1e-6));
 		float t = clamp(dot(p - a, ab) / max(len2, 1e-6), 0.0, 1.0);
 		vec2 q = a + ab * t;
 		vec2 diff = p - q;
 		float d = length(diff);
 		if (d < best_d) {
 			best_d = d;
-			vec2 tang = ab / max(sqrt(len2), 1e-4);
+			vec2 tang = ab / max(seg_len, 1e-4);
 			vec2 perp = vec2(-tang.y, tang.x);
 			best_s = dot(diff, perp);
+			best_along = acc_len + t * seg_len;
 		}
+		acc_len += seg_len;
 	}
-	return vec2(best_d, best_s);
+	return vec3(best_d, best_s, best_along);
 }
 
-vec2 spur_polyline_dist(vec2 p) {
+vec3 spur_polyline_dist(vec2 p) {
 	float best_d = 1e6;
 	float best_s = 0.0;
+	float best_along = 0.0;
+	float acc_len = 0.0;
 	for (int i = 0; i < 3; i++) {
 		vec2 a = spur_pts[i];
 		vec2 b = spur_pts[i + 1];
 		vec2 ab = b - a;
 		float len2 = dot(ab, ab);
+		float seg_len = sqrt(max(len2, 1e-6));
 		float t = clamp(dot(p - a, ab) / max(len2, 1e-6), 0.0, 1.0);
 		vec2 q = a + ab * t;
 		vec2 diff = p - q;
 		float d = length(diff);
 		if (d < best_d) {
 			best_d = d;
-			vec2 tang = ab / max(sqrt(len2), 1e-4);
+			vec2 tang = ab / max(seg_len, 1e-4);
 			vec2 perp = vec2(-tang.y, tang.x);
 			best_s = dot(diff, perp);
+			best_along = acc_len + t * seg_len;
 		}
+		acc_len += seg_len;
 	}
-	return vec2(best_d, best_s);
+	return vec3(best_d, best_s, best_along);
 }
 
 float analytical_rut_height(vec2 p, float mud_w, float gravel_w, out float out_rut_mask) {
@@ -222,8 +233,8 @@ float analytical_rut_height(vec2 p, float mud_w, float gravel_w, out float out_r
 	if (mud_w <= 0.02) {
 		return 0.0;
 	}
-	vec2 rd = road_polyline_dist(p);
-	vec2 sd = spur_polyline_dist(p);
+	vec3 rd = road_polyline_dist(p);
+	vec3 sd = spur_polyline_dist(p);
 
 	float wobble = 0.11 * sin(p.x * 0.52 + p.y * 0.39) + 0.06 * cos(p.y * 0.85 - p.x * 0.33);
 	float r_lat = abs(rd.y + wobble);
@@ -237,13 +248,18 @@ float analytical_rut_height(vec2 p, float mud_w, float gravel_w, out float out_r
 	float spur_rut = exp(-pow((s_lat - 0.92) / 0.26, 2.0)) * (1.0 - smoothstep(1.9, 2.8, sd.x)) * 0.85;
 	float spur_berm = exp(-pow(s_lat / 0.40, 2.0)) * (1.0 - smoothstep(1.8, 2.6, sd.x)) * 0.45;
 
-	// Transverse tire-lug ribs & organic broken mud pools (matched deterministically with AlpineTerrain)
-	float tire_lug = sin((p.x * 0.7 + p.y * 0.7) * 18.0 + sin(p.x * 3.1) * 0.8) * 0.5 + 0.5;
-	float tread_rib = ((tire_lug - 0.5) * 0.012 + (value_noise(p * 11.0) - 0.5) * 0.006) * max(rut_main * road_fade, spur_rut);
+	// Tangent-aligned transverse tire-lug ribs (strictly suppressed near/below water_level so puddles never zebra-stripe)
+	float road_rut_w = rut_main * road_fade;
+	float along = (road_rut_w >= spur_rut) ? rd.z : sd.z;
+	float tire_lug = sin(along * 15.5 + sin(p.x * 2.4 + p.y * 2.1) * 0.65) * 0.5 + 0.5;
 	float pool_n = 0.5 + 0.32 * sin(p.x * 0.31 + p.y * 0.24) * cos(p.x * 0.23 - p.y * 0.29) + 0.18 * sin(p.x * 0.67 - p.y * 0.52);
 	float pool_wave = smoothstep(0.38, 0.72, pool_n);
 	float rut_dip = max(max(rut_main, rut_inner) * road_fade, spur_rut) * (0.008 + 0.044 * pool_wave);
 	float squeeze_up = (rut_ridge * 0.026 + rut_center_berm * 0.028) * road_fade + spur_berm * 0.016;
+	float approx_h = base_at(p).r + (-rut_dip + squeeze_up) * mud_w * (1.0 - gravel_w * 0.55);
+	float dry_rut_factor = smoothstep(water_level + 0.018, water_level + 0.042, approx_h) * (1.0 - smoothstep(0.22, 0.50, pool_wave));
+	float rib_breakup = 0.40 + 0.60 * value_noise(p * 5.8);
+	float tread_rib = ((tire_lug - 0.5) * 0.0018 * rib_breakup + (value_noise(p * 11.0) - 0.5) * 0.0016) * max(road_rut_w, spur_rut) * dry_rut_factor;
 	out_rut_mask = clamp(max(max(rut_main, rut_inner) * road_fade, spur_rut), 0.0, 1.0) * mud_w * (1.0 - gravel_w * 0.55);
 	return (-rut_dip + squeeze_up + tread_rib) * mud_w * (1.0 - gravel_w * 0.55);
 }
@@ -288,32 +304,34 @@ float hero_terrain_detail(vec2 p, vec4 sp) {
 }
 
 float trail_height_at_world(vec2 p, float base_h, vec4 sp, float puddle_allow) {
-	float softness = clamp(sp.r * 0.95 + sp.g * 0.58 + sp.a * 0.14, 0.12, 1.0);
+	float softness = clamp(sp.r * 1.00 + sp.g * 0.84 + sp.a * 0.16, 0.14, 1.0);
 	float local_trench = mix(0.015, trench_depth, softness);
-	float local_rim = rim_height * clamp(sp.r * 1.0 + sp.g * 0.62 + sp.a * 0.10, 0.08, 1.0);
+	float local_rim = rim_height * clamp(sp.r * 1.00 + sp.g * 0.72 + sp.a * 0.12, 0.08, 1.0);
 
-	float raw_c = textureLod(trail_tex, clamp(world_to_trail_uv(p), vec2(0.0), vec2(1.0)), 0.0).b;
-	float warp_damp = 1.0 - smoothstep(0.08, 0.55, raw_c) * 0.80;
+	// Zero warp inside stamped cavities so vertex depression stays 1:1 aligned with eval_footprints_pom;
+	// keep jagged organic noise warp along outer displaced snow/mud rims.
+	vec4 tr_raw = textureLod(trail_tex, clamp(world_to_trail_uv(p), vec2(0.0), vec2(1.0)), 0.0);
+	float warp_damp = 1.0 - smoothstep(0.03, 0.28, max(tr_raw.r, tr_raw.b));
 	vec2 warp = (vec2(
 		value_noise(p * 6.8 + vec2(11.3, 4.7)) - 0.5,
 		value_noise(p * 6.8 + vec2(47.1, 29.4)) - 0.5
-	) * 0.056 + vec2(
+	) * 0.052 + vec2(
 		value_noise(p * 17.5 + vec2(3.1, 8.9)) - 0.5,
 		value_noise(p * 17.5 + vec2(19.2, 63.7)) - 0.5
-	) * 0.022) * warp_damp;
+	) * 0.020) * warp_damp;
 
 	vec2 uv = world_to_trail_uv(p + warp);
 	vec4 tr = textureLod(trail_tex, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
 	float ef = edge_fade(uv);
-	float trench = tr.r * ef;
+	float trench = max(tr_raw.r * edge_fade(world_to_trail_uv(p)), tr.r * ef * 0.85);
 
 	float rim_raw = pow(clamp(tr.g - tr.r * 0.72, 0.0, 1.0), rim_power) * ef;
 	float above_water = mix(1.0, smoothstep(-0.012, 0.010, base_h - water_level), step(0.35, puddle_allow));
 	float rim = rim_raw * mix(1.0, clod_crust(p), rim_chunkiness) * above_water;
 
-	float crumb = (value_noise(p * 20.0) - 0.5) * 0.014 * trench * softness;
+	float crumb = (value_noise(p * 20.0) - 0.5) * 0.012 * trench * softness;
 	float floor_lim = max(track_floor, base_h - local_trench);
-	float sunk = mix(base_h, floor_lim + crumb, smoothstep(0.03, 0.78, trench));
+	float sunk = mix(base_h, floor_lim + crumb, pow(smoothstep(0.03, 0.86, trench), 0.90));
 	return (sunk - base_h) + rim * local_rim;
 }
 
@@ -334,6 +352,15 @@ void vertex() {
 
 	float rut_mask_v = 0.0;
 	float rut_y = analytical_rut_height(world.xz, sp.g, sp.a, rut_mask_v);
+	vec2 rut_slope_v = vec2(0.0);
+	if (sp.g > 0.02) {
+		float re = 0.04;
+		float tmp_m = 0.0;
+		float rx1 = analytical_rut_height(world.xz + vec2(re, 0.0), sp.g, sp.a, tmp_m);
+		float rz1 = analytical_rut_height(world.xz + vec2(0.0, re), sp.g, sp.a, tmp_m);
+		rut_slope_v = vec2((rx1 - rut_y) / re, (rz1 - rut_y) / re);
+	}
+	v_rut_info = vec3(rut_slope_v, rut_mask_v);
 	float macro_y = macro_terrain_relief(world.xz, sp);
 	float hero_y = (patch_level == 2) ? hero_terrain_detail(world.xz, sp) : 0.0;
 	float base_h = b.r + rut_y + macro_y + hero_y;
@@ -391,46 +418,42 @@ void fragment() {
 	float grass_w = clamp(sp.b, 0.0, 1.0);
 	float gravel_w = clamp(sp.a + (value_noise(p * 2.6) - 0.5) * 0.28 * sp.a, 0.0, 1.0);
 
-	// Chunky dirty grey-brown slush collar bridging snow & wet mud
-	float slush_clump = smoothstep(0.20, 0.68, voronoi_crust(p * 5.8) * 0.55 + value_noise(p * 12.5) * 0.45);
-	float border_zone = smoothstep(0.04, 0.45, snow_raw) * (1.0 - smoothstep(0.45, 0.86, snow_raw));
-	float slush_w = clamp(border_zone * (0.62 + 0.78 * slush_clump) * (0.45 + 0.55 * max(mud_w, gravel_w)), 0.0, 1.0);
-
-	// Compute multi-scale world height slopes
-	float dh_dx = 0.0;
-	float dh_dz = 0.0;
-	vec2 bh_step = vec2(0.28, 0.0);
-	dh_dx += (base_at(p + bh_step.xy).r - base_at(p - bh_step.xy).r) / (2.0 * bh_step.x);
-	dh_dz += (base_at(p + bh_step.yx).r - base_at(p - bh_step.yx).r) / (2.0 * bh_step.x);
-
-	float rut_mask = 0.0;
-	float rut_c = analytical_rut_height(p, sp.g, sp.a, rut_mask);
-	if (sp.g > 0.02) {
-		float re = 0.035;
-		float tmp_m = 0.0;
-		float rx1 = analytical_rut_height(p + vec2(re, 0.0), sp.g, sp.a, tmp_m);
-		float rx0 = analytical_rut_height(p - vec2(re, 0.0), sp.g, sp.a, tmp_m);
-		float rz1 = analytical_rut_height(p + vec2(0.0, re), sp.g, sp.a, tmp_m);
-		float rz0 = analytical_rut_height(p - vec2(0.0, re), sp.g, sp.a, tmp_m);
-		dh_dx += (rx1 - rx0) / (2.0 * re);
-		dh_dz += (rz1 - rz0) / (2.0 * re);
+	// Wider wet icy-brown thaw slush collar bridging snow & wet mud/gravel (only evaluate Voronoi inside transition band!)
+	float border_zone = smoothstep(0.02, 0.48, snow_raw) * (1.0 - smoothstep(0.42, 0.94, snow_raw));
+	float slush_clump = 0.5;
+	float slush_w = 0.0;
+	if (border_zone > 0.005) {
+		slush_clump = smoothstep(0.18, 0.72, voronoi_crust(p * 5.2) * 0.52 + value_noise(p * 11.5) * 0.48);
+		slush_w = clamp(border_zone * (0.68 + 0.76 * slush_clump) * (0.48 + 0.52 * max(mud_w, gravel_w)), 0.0, 1.0);
 	}
 
-	float macro_eps = (patch_level == 2) ? 0.035 : 0.09;
-	dh_dx += (macro_terrain_relief(p + vec2(macro_eps, 0.0), sp) - macro_terrain_relief(p - vec2(macro_eps, 0.0), sp)) / (2.0 * macro_eps);
-	dh_dz += (macro_terrain_relief(p + vec2(0.0, macro_eps), sp) - macro_terrain_relief(p - vec2(0.0, macro_eps), sp)) / (2.0 * macro_eps);
+	// Compute multi-scale world height slopes (fast forward-diff + vertex-evaluated rut gradient)
+	float dh_dx = v_rut_info.x;
+	float dh_dz = v_rut_info.y;
+	float rut_mask = v_rut_info.z;
+	float bh_step = 0.28;
+	dh_dx += (base_at(p + vec2(bh_step, 0.0)).r - b.r) / bh_step;
+	dh_dz += (base_at(p + vec2(0.0, bh_step)).r - b.r) / bh_step;
+
+	float macro_eps = (patch_level == 2) ? 0.04 : 0.10;
+	float mac_c = macro_terrain_relief(p, sp);
+	dh_dx += (macro_terrain_relief(p + vec2(macro_eps, 0.0), sp) - mac_c) / macro_eps;
+	dh_dz += (macro_terrain_relief(p + vec2(0.0, macro_eps), sp) - mac_c) / macro_eps;
 
 	// Fine snow sugar grain relief
-	float grain_eps = 0.015;
-	float g_x = value_noise((p + vec2(grain_eps, 0.0)) * 32.0) - value_noise((p - vec2(grain_eps, 0.0)) * 32.0);
-	float g_z = value_noise((p + vec2(0.0, grain_eps)) * 32.0) - value_noise((p - vec2(0.0, grain_eps)) * 32.0);
-	dh_dx += (g_x / (2.0 * grain_eps)) * 0.004 * snow_w;
-	dh_dz += (g_z / (2.0 * grain_eps)) * 0.004 * snow_w;
+	if (snow_w > 0.05) {
+		float grain_eps = 0.016;
+		float g_c = value_noise(p * 32.0);
+		dh_dx += ((value_noise((p + vec2(grain_eps, 0.0)) * 32.0) - g_c) / grain_eps) * 0.0045 * snow_w;
+		dh_dz += ((value_noise((p + vec2(0.0, grain_eps)) * 32.0) - g_c) / grain_eps) * 0.0045 * snow_w;
+	}
 
 	float canopy = b.g;
 	float trench = 0.0;
 	float rim = 0.0;
 	float raw_compaction = 0.0;
+	float mud_stain = 0.0;
+	float cavity_vis = 1.0;
 	vec4 fp_res = vec4(0.0, 0.0, 1.0, 0.0);
 	vec2 fp_slope = vec2(0.0);
 	vec3 v_world = normalize((INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz);
@@ -438,33 +461,61 @@ void fragment() {
 	if (patch_level >= 1) {
 		if (patch_level == 2) {
 			float he = 0.025;
-			dh_dx += (hero_terrain_detail(p + vec2(he, 0.0), sp) - hero_terrain_detail(p - vec2(he, 0.0), sp)) / (2.0 * he);
-			dh_dz += (hero_terrain_detail(p + vec2(0.0, he), sp) - hero_terrain_detail(p - vec2(0.0, he), sp)) / (2.0 * he);
+			float hd_c = hero_terrain_detail(p, sp);
+			dh_dx += (hero_terrain_detail(p + vec2(he, 0.0), sp) - hd_c) / he;
+			dh_dz += (hero_terrain_detail(p + vec2(0.0, he), sp) - hd_c) / he;
 		}
 		vec2 uv = world_to_trail_uv(p);
 		float ef = edge_fade(uv);
 		if (ef > 0.001) {
 			vec4 tr = texture(trail_tex, uv);
-			trench = tr.r * ef;
-			float rim_raw = pow(clamp(tr.g - tr.r * 0.72, 0.0, 1.0), rim_power) * ef;
-			float above_water = mix(1.0, smoothstep(-0.012, 0.010, v_base_depth - water_level), step(0.35, b.b));
-			rim = rim_raw * mix(1.0, clod_crust(p), rim_chunkiness) * above_water;
-			raw_compaction = tr.b * ef;
+			float tr_active = max(tr.r, max(tr.g, tr.b));
+			if (tr_active > 0.002) {
+				trench = tr.r * ef;
+				float rim_raw = pow(clamp(tr.g - tr.r * 0.68, 0.0, 1.0), rim_power) * ef;
+				float above_water = mix(1.0, smoothstep(-0.012, 0.010, v_base_depth - water_level), step(0.35, b.b));
+				rim = rim_raw * mix(1.0, clod_crust(p), rim_chunkiness) * above_water;
+				raw_compaction = tr.b * ef;
+				mud_stain = tr.a * ef;
 
-			float step_w = 1.15 * trail_world_size * trail_texel_size;
-			float h_x1 = trail_height_at_world(p + vec2(step_w, 0.0), v_base_depth, sp, b.b);
-			float h_x0 = trail_height_at_world(p - vec2(step_w, 0.0), v_base_depth, sp, b.b);
-			float h_z1 = trail_height_at_world(p + vec2(0.0, step_w), v_base_depth, sp, b.b);
-			float h_z0 = trail_height_at_world(p - vec2(0.0, step_w), v_base_depth, sp, b.b);
-			dh_dx += ((h_x1 - h_x0) / (2.0 * step_w)) * normal_strength;
-			dh_dz += ((h_z1 - h_z0) / (2.0 * step_w)) * normal_strength;
+				float step_w = 1.20 * trail_world_size * trail_texel_size;
+				float h_c = trail_height_at_world(p, v_base_depth, sp, b.b);
+				float h_x1 = trail_height_at_world(p + vec2(step_w, 0.0), v_base_depth, sp, b.b);
+				float h_z1 = trail_height_at_world(p + vec2(0.0, step_w), v_base_depth, sp, b.b);
+				dh_dx += ((h_x1 - h_c) / step_w) * normal_strength;
+				dh_dz += ((h_z1 - h_c) / step_w) * normal_strength;
 
-			if (fp_count > 0) {
-				fp_res = eval_footprints_pom(p, v_world, sun_dir, fp_slope);
-				vec2 clamped_slope = mix(fp_slope, clamp(fp_slope, vec2(-0.82), vec2(0.82)), snow_w);
-				float fp_norm_mul = mix(mix(2.25, 0.68, snow_w), 0.85, gravel_w);
-				dh_dx += clamped_slope.x * fp_norm_mul;
-				dh_dz += clamped_slope.y * fp_norm_mul;
+				if (fp_count > 0) {
+					fp_res = eval_footprints_pom(p, v_world, sun_dir, fp_slope);
+					vec2 clamped_slope = mix(fp_slope, clamp(fp_slope, vec2(-0.88), vec2(0.88)), snow_w);
+					float fp_norm_mul = mix(mix(2.35, 0.85, snow_w), 0.88, gravel_w);
+					dh_dx += clamped_slope.x * fp_norm_mul;
+					dh_dz += clamped_slope.y * fp_norm_mul;
+				}
+
+				// Fast 4-step directional raking-sun heightfield self-shadowing across full 20m MidPatch + HeroPatch
+				if ((trench > 0.02 || rim > 0.02 || fp_res.x > 0.02) && (snow_w > 0.12 || mud_w > 0.12)) {
+					vec3 sn = normalize(sun_dir);
+					float horz_len = max(length(sn.xz), 0.12);
+					vec2 sun_xz = sn.xz / horz_len;
+					float sun_slope = max(sn.y, 0.16) / horz_len;
+					float loc_tr = trench_depth * clamp(sp.r + sp.g * 0.84, 0.15, 1.0);
+					float loc_rm = rim_height * clamp(sp.r + sp.g * 0.72, 0.10, 1.0);
+					float h_self = -trench * loc_tr + rim * loc_rm;
+					float occ = 0.0;
+					for (int k = 1; k <= 4; k++) {
+						float d = float(k) * 0.055;
+						vec2 suv_k = clamp(world_to_trail_uv(p + sun_xz * d), vec2(0.0), vec2(1.0));
+						vec4 tr_k = textureLod(trail_tex, suv_k, 0.0);
+						float rm_k = pow(clamp(tr_k.g - tr_k.r * 0.68, 0.0, 1.0), rim_power);
+						float h_s = -tr_k.r * loc_tr + rm_k * loc_rm;
+						float delta_h = h_s - (h_self + d * sun_slope);
+						if (delta_h > 0.0) {
+							occ = max(occ, clamp(delta_h * 17.5, 0.0, 1.0) * (1.0 - float(k) * 0.14));
+						}
+					}
+					cavity_vis = 1.0 - occ * mix(0.62, 0.78, snow_w);
+				}
 			}
 		}
 	}
@@ -472,89 +523,113 @@ void fragment() {
 	vec3 n_land_world = normalize(vec3(-dh_dx, 1.0, -dh_dz));
 	float steep = smoothstep(0.22, 0.72, 1.0 - n_land_world.y);
 
-	// ---- Sample PBR maps for Snow, Slush, Mud, and Packed Timber/Gravel ----
-	vec2 suv1 = p / snow_tile;
-	vec2 suv2 = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p / (snow_tile * 2.15);
-	float snow_photo = dot(texture(snow_albedo, suv1).rgb + texture(snow_albedo, suv2).rgb, vec3(0.5 / 3.0));
-	vec3 snow_nrm = normalize(texture(snow_normal, suv1).rgb * 2.0 - 1.0 + texture(snow_normal, suv2).rgb * 2.0 - 1.0) * 0.5 + 0.5;
-	float snow_r = texture(snow_rough, suv1).r;
+	// ---- Sample PBR maps conditionally by surface weight (skips unused 2K fetches + Voronoi loops!) ----
+	float snow_photo = 0.9;
+	vec3 snow_nrm = vec3(0.5, 0.5, 1.0);
+	float snow_r = 0.85;
+	if (snow_w > 0.005) {
+		vec2 suv1 = p / snow_tile;
+		vec2 suv2 = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p / (snow_tile * 2.15);
+		snow_photo = dot(texture(snow_albedo, suv1).rgb + texture(snow_albedo, suv2).rgb, vec3(0.5 / 3.0));
+		snow_nrm = normalize(texture(snow_normal, suv1).rgb * 2.0 - 1.0 + texture(snow_normal, suv2).rgb * 2.0 - 1.0) * 0.5 + 0.5;
+		snow_r = texture(snow_rough, suv1).r;
+	}
 
 	vec2 muv1 = p / mud_tile;
-	vec2 muv2 = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p / (mud_tile * 2.15);
-	// Rich dark earthy brown alpine clay-mud
-	vec3 mud_tex_col = mix(texture(mud_albedo, muv1).rgb, texture(mud_albedo, muv2).rgb, 0.42) * vec3(0.88, 0.58, 0.36);
-	vec3 mud_nrm = normalize(texture(mud_normal, muv1).rgb * 2.0 - 1.0 + texture(mud_normal, muv2).rgb * 2.0 - 1.0) * 0.5 + 0.5;
-	float mud_r = mix(texture(mud_rough, muv1).r, texture(mud_rough, muv2).r, 0.42);
+	vec3 mud_tex_col = vec3(0.18, 0.13, 0.09);
+	vec3 mud_nrm = vec3(0.5, 0.5, 1.0);
+	float mud_r = 0.78;
+	if (mud_w > 0.005 || gravel_w > 0.005 || slush_w > 0.005 || mud_stain > 0.01) {
+		vec2 muv2 = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p / (mud_tile * 2.15);
+		mud_tex_col = mix(texture(mud_albedo, muv1).rgb, texture(mud_albedo, muv2).rgb, 0.42) * vec3(1.10, 0.80, 0.55);
+		mud_nrm = normalize(texture(mud_normal, muv1).rgb * 2.0 - 1.0 + texture(mud_normal, muv2).rgb * 2.0 - 1.0) * 0.5 + 0.5;
+		mud_r = mix(texture(mud_rough, muv1).r, texture(mud_rough, muv2).r, 0.42);
+	}
 
 	if (steep > 0.01) {
 		vec2 uv_x = vec2(v_world_pos.z, v_world_pos.y) / 0.60;
 		vec2 uv_z = vec2(v_world_pos.x, v_world_pos.y) / 0.60;
 		vec2 nw = abs(n_land_world.xz);
 		nw = nw / max(nw.x + nw.y, 0.0001);
-		float w_snow = dot(texture(snow_albedo, uv_x).rgb, vec3(1.0 / 3.0)) * nw.x + dot(texture(snow_albedo, uv_z).rgb, vec3(1.0 / 3.0)) * nw.y;
-		vec3 w_snrm = texture(snow_normal, uv_x).rgb * nw.x + texture(snow_normal, uv_z).rgb * nw.y;
-		snow_photo = mix(snow_photo, w_snow, steep);
-		snow_nrm = mix(snow_nrm, w_snrm, steep);
-
-		vec3 w_mcol = texture(mud_albedo, uv_x).rgb * nw.x + texture(mud_albedo, uv_z).rgb * nw.y;
-		vec3 w_mnrm = texture(mud_normal, uv_x).rgb * nw.x + texture(mud_normal, uv_z).rgb * nw.y;
-		mud_tex_col = mix(mud_tex_col, w_mcol, steep);
-		mud_nrm = mix(mud_nrm, w_mnrm, steep);
+		if (snow_w > 0.01) {
+			float w_snow = dot(texture(snow_albedo, uv_x).rgb, vec3(1.0 / 3.0)) * nw.x + dot(texture(snow_albedo, uv_z).rgb, vec3(1.0 / 3.0)) * nw.y;
+			vec3 w_snrm = texture(snow_normal, uv_x).rgb * nw.x + texture(snow_normal, uv_z).rgb * nw.y;
+			snow_photo = mix(snow_photo, w_snow, steep);
+			snow_nrm = mix(snow_nrm, w_snrm, steep);
+		}
+		if (mud_w > 0.01 || gravel_w > 0.01) {
+			vec3 w_mcol = texture(mud_albedo, uv_x).rgb * nw.x + texture(mud_albedo, uv_z).rgb * nw.y;
+			vec3 w_mnrm = texture(mud_normal, uv_x).rgb * nw.x + texture(mud_normal, uv_z).rgb * nw.y;
+			mud_tex_col = mix(mud_tex_col, w_mcol, steep);
+			mud_nrm = mix(mud_nrm, w_mnrm, steep);
+		}
 	}
 
 	float track = smoothstep(0.06, 0.68, max(trench, raw_compaction * 0.75)) * 0.92;
 	float rim_mask = clamp(rim * 1.42, 0.0, 1.0);
 
-	// 1) Pure Alpine Snow Layer (grounded PBR albedo so highlights keep texture instead of clipping white)
-	vec3 snow_lit = mix(snow_color, rim_color, rim_mask * 0.50) * (0.82 + 0.16 * snow_photo);
-	float snow_crevice = (0.82 + 0.26 * clod_crust(p)) * (1.0 - 0.16 * smoothstep(0.62, 0.98, raw_compaction));
-	snow_lit = mix(snow_lit, trodden_color * snow_crevice, max(track * 0.56, steep * track * 0.62) * snow_w);
+	// 1) Pure Alpine Snow Layer + bright displaced berms + deep glacial-blue cavity self-shadow + mud-tracked stain
+	vec3 snow_lit = mix(snow_color, rim_color * 1.05, rim_mask * 0.68) * (0.84 + 0.16 * snow_photo);
+	float snow_crevice = (0.80 + 0.28 * clod_crust(p)) * (1.0 - 0.18 * smoothstep(0.58, 0.96, raw_compaction));
+	snow_lit = mix(snow_lit, trodden_color * snow_crevice, max(track * 0.62, steep * track * 0.68) * snow_w);
+	snow_lit = mix(snow_lit, shaded_color * 0.80, (1.0 - cavity_vis) * 0.88);
 	float litter = smoothstep(0.80, 0.92, value_noise(p * 5.0)) * canopy;
-	snow_lit = mix(snow_lit, shaded_color, canopy * 0.46) * (1.0 - litter * 0.38);
-	float snow_rough_f = mix(snow_r, 0.60, track);
+	snow_lit = mix(snow_lit, shaded_color, canopy * 0.44) * (1.0 - litter * 0.36);
+	float mud_track_w = clamp(mud_stain * 1.65 * (0.58 + 0.42 * clod_crust(p)), 0.0, 1.0) * smoothstep(0.015, 0.12, max(trench, raw_compaction)) * snow_w;
+	snow_lit = mix(snow_lit, mud_tex_col * 0.44, mud_track_w * 0.90);
+	float snow_rough_f = mix(mix(snow_r, 0.60, track), 0.30, mud_track_w * 0.75);
 
-	// 2) Rich Earthy Brown Wet Mud + Tire Ruts + Broken Turbid Puddles
+	// 2) Rich Earthy Brown Wet Mud + Tire Ruts + Smooth Beer-Lambert Turbid Puddles
 	float puddle_ok = step(0.32, b.b) * (1.0 - smoothstep(0.24, 0.52, snow_w));
 	float bank_fp = clamp(max(fp_res.x, raw_compaction * 0.82) * smoothstep(water_level - 0.016, water_level - 0.002, v_base_depth), 0.0, 1.0);
-	float mud_edge_h = (texture(mud_disp, muv1).r - 0.5) * 0.012;
+	float mud_edge_h = (texture(mud_disp, muv1).r - 0.5) * 0.006;
 	float water_depth = (water_level - (mix(v_surf_y_raw, v_base_depth, bank_fp) + mud_edge_h)) * puddle_ok;
-	// Soft feathered wet-to-water shoreline & suppress water clipping inside dry-bank bootprints
-	float is_water = smoothstep(-0.0020, 0.0080, water_depth) * puddle_ok * (1.0 - bank_fp * 0.96);
+	float is_water = smoothstep(-0.0025, 0.0080, water_depth) * puddle_ok * (1.0 - bank_fp * 0.96);
 	float wet_shore = (1.0 - smoothstep(0.0, 0.16, max(0.0, -water_depth))) * puddle_ok;
 	float wetness = clamp(max(max(wet_shore, rut_mask * 0.88), track * 0.68), 0.0, 1.0);
 
 	float turf = clamp((grass_w - 0.14) * 1.45, 0.0, 1.0) * (1.0 - wet_shore) * (1.0 - rut_mask * 0.85) * (1.0 - track * 0.70);
 	vec3 turf_col = mix(vec3(0.085, 0.072, 0.028), vec3(0.15, 0.125, 0.048), value_noise(p * 14.0));
-	vec3 mud_lit = mud_tex_col * mix(0.88, 0.28, wetness) * mix(1.0, 0.78, max(track, rut_mask) * 0.48);
-	mud_lit = mix(mud_lit, mud_tex_col * 0.95, rim_mask * (1.0 - wet_shore) * 0.28);
+	// Lift shaded wet-mud floor so mud under spruce canopy retains readable clay color; bright warm sunlit rims
+	vec3 mud_lit = mud_tex_col * mix(0.98, 0.50, wetness) * mix(1.0, 0.84, max(track, rut_mask) * 0.42);
+	mud_lit = mix(mud_lit, mud_tex_col * 1.06, rim_mask * (1.0 - wet_shore) * 0.42);
+	mud_lit *= mix(0.62, 1.0, cavity_vis);
 	mud_lit = mix(mud_lit, turf_col, turf * 0.72);
-	float mud_rough_f = clamp(mix(mix(0.88, mud_r, 0.65), 0.28, wetness), 0.24, 0.96);
+	float mud_rough_f = clamp(mix(mix(0.84, mud_r, 0.65), 0.18, wetness), 0.14, 0.94);
 	mud_rough_f = mix(mud_rough_f, 0.92, turf * 0.82);
 
-	// 3) Chunky Dirty Brown-Grey Slush Transition Layer
-	vec2 duv1 = p / 1.25;
-	vec2 duv2 = mat2(vec2(0.6, -0.8), vec2(0.8, 0.6)) * p / 2.6;
-	vec3 dirty_raw = mix(texture(dirty_snow_albedo, duv1).rgb, texture(dirty_snow_albedo, duv2).rgb, 0.45);
-	vec3 slush_col = pow(max(dirty_raw, vec3(0.001)), vec3(1.10)) * vec3(0.76, 0.73, 0.70);
-	slush_col = mix(slush_col, mud_tex_col * 0.70, clamp(0.32 + mud_w * 0.42 + (1.0 - slush_clump) * 0.34, 0.0, 0.78));
+	// 3) Wet Icy-Brown Thaw Slush Transition Layer (only sample when inside snow-mud border!)
+	vec3 slush_col = mud_tex_col * 0.52;
+	if (slush_w > 0.005) {
+		vec2 duv1 = p / 1.25;
+		vec2 duv2 = mat2(vec2(0.6, -0.8), vec2(0.8, 0.6)) * p / 2.6;
+		vec3 dirty_raw = mix(texture(dirty_snow_albedo, duv1).rgb, texture(dirty_snow_albedo, duv2).rgb, 0.45);
+		slush_col = pow(max(dirty_raw, vec3(0.001)), vec3(1.12)) * vec3(0.68, 0.67, 0.66);
+		float slush_wet = smoothstep(0.15, 0.75, 1.0 - slush_clump) * (0.45 + 0.55 * mud_w);
+		slush_col = mix(slush_col, mud_tex_col * 0.52, clamp(0.28 + mud_w * 0.44 + slush_wet * 0.36, 0.0, 0.82));
+	}
 
-	// 4) Worked Logging Yard: Damp Earthy Soil + Seamless Woodchips & Sawdust Milling Zones
-	float macro_yard = value_noise(p * 0.16) * 0.55 + value_noise(p * 0.45 + vec2(19.2, 7.4)) * 0.45;
-	float pebble_n = voronoi_crust(p * 14.0) * 0.55 + voronoi_crust(p * 28.0) * 0.45;
-	float shed_near = 1.0 - smoothstep(3.0, 10.5, length(p - vec2(20.5, 15.0)));
-	float dock_near = 1.0 - smoothstep(2.5, 8.5, length(p - vec2(8.0, 17.0)));
-	float fine_chip = value_noise(p * 14.0) * 0.55 + value_noise(p * 32.0) * 0.45;
-	vec2 buv1 = p / 1.85;
-	vec2 buv2 = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p / 3.9;
-	vec3 bark_col = mix(texture(bark_albedo, buv1).rgb, texture(bark_albedo, buv2).rgb, 0.45);
-	vec3 gravel_earth = mix(mud_tex_col * vec3(0.88, 0.80, 0.70), vec3(0.11, 0.09, 0.065), 0.42);
-	gravel_earth *= mix(0.82, 1.10, macro_yard) * mix(0.86, 1.12, pebble_n);
-	vec3 sawdust_mix = bark_col * vec3(0.88, 0.82, 0.74);
-	float chip_w = clamp(0.18 + max(shed_near * 0.45, dock_near * 0.34) + (fine_chip - 0.5) * 0.24, 0.08, 0.72);
-	vec3 gravel_col = mix(gravel_earth, sawdust_mix, chip_w);
-	gravel_col *= (1.0 - canopy * 0.16);
-	vec3 gravel_nrm = mix(mud_nrm, texture(bark_normal, buv1).rgb, chip_w * 0.75);
-	float gravel_rough_f = mix(0.92, mix(0.82, texture(bark_rough, buv1).r, 0.65), chip_w) * mix(0.92, 1.04, macro_yard);
+	// 4) Worked Logging Yard: Damp Earthy Soil + Seamless Woodchips (only evaluated where gravel_w > 0!)
+	vec3 gravel_col = mud_tex_col * 0.72;
+	vec3 gravel_nrm = mud_nrm;
+	float gravel_rough_f = 0.88;
+	if (gravel_w > 0.005) {
+		float macro_yard = value_noise(p * 0.16) * 0.55 + value_noise(p * 0.45 + vec2(19.2, 7.4)) * 0.45;
+		float pebble_n = voronoi_crust(p * 14.0) * 0.55 + voronoi_crust(p * 28.0) * 0.45;
+		float shed_near = 1.0 - smoothstep(3.0, 10.5, length(p - vec2(20.5, 15.0)));
+		float dock_near = 1.0 - smoothstep(2.5, 8.5, length(p - vec2(8.0, 17.0)));
+		float fine_chip = value_noise(p * 14.0) * 0.55 + value_noise(p * 32.0) * 0.45;
+		vec2 buv1 = p / 1.85;
+		vec2 buv2 = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p / 3.9;
+		vec3 bark_col = mix(texture(bark_albedo, buv1).rgb, texture(bark_albedo, buv2).rgb, 0.45);
+		vec3 gravel_earth = mix(mud_tex_col * vec3(0.88, 0.80, 0.70), vec3(0.11, 0.09, 0.065), 0.42);
+		gravel_earth *= mix(0.82, 1.10, macro_yard) * mix(0.86, 1.12, pebble_n);
+		vec3 sawdust_mix = bark_col * vec3(0.88, 0.82, 0.74);
+		float chip_w = clamp(0.18 + max(shed_near * 0.45, dock_near * 0.34) + (fine_chip - 0.5) * 0.24, 0.08, 0.72);
+		gravel_col = mix(gravel_earth, sawdust_mix, chip_w) * (1.0 - canopy * 0.16);
+		gravel_nrm = mix(mud_nrm, texture(bark_normal, buv1).rgb, chip_w * 0.75);
+		gravel_rough_f = mix(0.92, mix(0.82, texture(bark_rough, buv1).r, 0.65), chip_w) * mix(0.92, 1.04, macro_yard);
+	}
 
 	// Blend all terrain surface weights cleanly
 	float land_sum = max(snow_w + mud_w + gravel_w, 0.001);
@@ -562,9 +637,9 @@ void fragment() {
 	land_col = mix(land_col, slush_col, slush_w * 0.88);
 
 	float land_rough = (snow_rough_f * snow_w + mud_rough_f * mud_w + gravel_rough_f * gravel_w) / land_sum;
-	land_rough = mix(land_rough, mix(0.28, 0.56, slush_clump), slush_w * 0.80);
+	land_rough = mix(land_rough, mix(0.16, 0.44, slush_clump), slush_w * 0.85);
 
-	float land_spec = mix(0.36, 0.48, wetness * mud_w + slush_w * 0.30 + rim_mask * 0.14);
+	float land_spec = mix(0.36, 0.54, wetness * mud_w + slush_w * 0.45 + rim_mask * 0.14);
 	land_spec = mix(land_spec, 0.24, gravel_w * (1.0 - mud_w));
 
 	vec3 land_nrm = normalize(mix(mix(mud_nrm, snow_nrm, snow_w / max(snow_w + mud_w, 0.001)), gravel_nrm, gravel_w * 0.80));
@@ -592,35 +667,51 @@ void fragment() {
 
 	float land_ao = 1.0 - canopy * 0.18 - track * 0.14 - sole_mask * (0.06 + 0.12 * sole_lug);
 
-	// 2D Wave-Equation Ripple Normal for glassy sky-mirroring rainwater puddles
-	float step_r = 1.4 * ripple_world_size * ripple_texel_size;
-	float rx1 = sample_ripple(p + vec2(step_r, 0.0));
-	float rx0 = sample_ripple(p - vec2(step_r, 0.0));
-	float rz1 = sample_ripple(p + vec2(0.0, step_r));
-	float rz0 = sample_ripple(p - vec2(0.0, step_r));
-	float breeze_x = cos(p.x * 12.5 + TIME * 1.4) * sin(p.y * 9.0 - TIME * 1.1) * 0.0045;
-	float breeze_z = sin(p.y * 11.0 - TIME * 1.2) * cos(p.x * 9.5 + TIME * 1.5) * 0.0045;
-	float r_dx = ((rx1 - rx0) / (2.0 * step_r)) * ripple_normal_strength * 0.015 + breeze_x;
-	float r_dz = ((rz1 - rz0) / (2.0 * step_r)) * ripple_normal_strength * 0.015 + breeze_z;
-	vec3 n_water_world = normalize(vec3(-r_dx, 1.0, -r_dz));
+	// Water seepage pooling strictly deep inside depressed wet mud boot cavities (no silver edge halo on trenches!)
+	float fp_seep_noise = 0.72 + 0.28 * value_noise(p * 18.0);
+	float fp_water_pool = smoothstep(0.50, 0.86, trench * fp_seep_noise) * (1.0 - rim_mask) * mud_w * (1.0 - snow_w * 0.85) * (1.0 - gravel_w * 0.85) * (0.45 + 0.55 * wetness);
+	fp_water_pool = max(fp_water_pool, deep_pool * mud_w * (1.0 - snow_w * 0.85) * (1.0 - gravel_w * 0.85) * 0.80);
 
-	// Deep clear dark rainwater over submerged mud with organic shoreline meniscus & crisp sky/tree reflections
-	float shore_warp = (value_noise(p * 5.2) - 0.5) * 0.012 + (value_noise(p * 13.5) - 0.5) * 0.005;
-	float w_mask = smoothstep(0.08, 0.72, is_water + shore_warp * 18.0 * step(0.02, is_water));
-	float shallow_trans = smoothstep(0.0, 0.026, water_depth);
-	vec3 water_col = mix(mud_lit * 0.34, vec3(0.014, 0.016, 0.018), shallow_trans);
+	// 2D Wave-Equation Ripple Normal (skipped on dry/snow pixels for GPU savings!)
+	vec3 n_water_world = vec3(0.0, 1.0, 0.0);
+	if (is_water > 0.01) {
+		float step_r = 1.4 * ripple_world_size * ripple_texel_size;
+		float rx1 = sample_ripple(p + vec2(step_r, 0.0));
+		float rx0 = sample_ripple(p - vec2(step_r, 0.0));
+		float rz1 = sample_ripple(p + vec2(0.0, step_r));
+		float rz0 = sample_ripple(p - vec2(0.0, step_r));
+		float breeze_x = cos(p.x * 12.5 + TIME * 1.4) * sin(p.y * 9.0 - TIME * 1.1) * 0.0022;
+		float breeze_z = sin(p.y * 11.0 - TIME * 1.2) * cos(p.x * 9.5 + TIME * 1.5) * 0.0022;
+		float r_dx = ((rx1 - rx0) / (2.0 * step_r)) * ripple_normal_strength * 0.052 + breeze_x;
+		float r_dz = ((rz1 - rz0) / (2.0 * step_r)) * ripple_normal_strength * 0.052 + breeze_z;
+		n_water_world = normalize(vec3(-r_dx, 1.0, -r_dz));
+	} else if (fp_water_pool > 0.05) {
+		float sx = (value_noise(p * 34.0 + vec2(0.2, 0.0)) - value_noise(p * 34.0)) * 0.12;
+		float sz = (value_noise(p * 34.0 + vec2(0.0, 0.2)) - value_noise(p * 34.0)) * 0.12;
+		n_water_world = normalize(vec3(-sx, 1.0, -sz));
+	}
+
+	// Smooth Beer-Lambert rainwater absorption over submerged mud + shimmering water-filled mud footprints
+	float w_puddle = smoothstep(0.04, 0.78, is_water);
+	float w_mask = max(w_puddle, fp_water_pool * 0.78);
+	float eff_depth = max(water_depth, fp_water_pool * 0.022);
+	float absorb = exp(-max(eff_depth, 0.0) * 76.0);
+	vec3 water_col = mix(vec3(0.018, 0.016, 0.014), mud_lit * 0.48, absorb);
 	vec3 final_n_world = normalize(mix(n_land_world, n_water_world, w_mask));
 
 	NORMAL = normalize((VIEW_MATRIX * vec4(final_n_world, 0.0)).xyz);
 	NORMAL_MAP = land_nrm;
-	NORMAL_MAP_DEPTH = mix(nrm_depth, 0.0, w_mask);
+	NORMAL_MAP_DEPTH = mix(nrm_depth, 0.04, w_mask);
 
 	ALBEDO = mix(land_col, water_col, w_mask);
-	ROUGHNESS = mix(land_rough, 0.018, w_mask);
-	SPECULAR = mix(land_spec, 0.62, w_mask);
+	ROUGHNESS = mix(land_rough, mix(0.055, 0.018, w_puddle), w_mask);
+	SPECULAR = mix(land_spec, 0.66, w_mask);
+	// Realistic damp-soil clearcoat outside puddles (never plastic wrap); glassy liquid clearcoat strictly on water
+	CLEARCOAT = clamp(max(wetness * mud_w * (1.0 - turf * 0.85) * 0.36, max(slush_w * 0.32, w_mask * 0.92)), 0.0, 1.0);
+	CLEARCOAT_ROUGHNESS = mix(0.24, 0.035, w_mask);
 	AO = mix(land_ao, 1.0, w_mask);
 	SSS_STRENGTH = sss_strength * snow_w * (1.0 - slush_w * 0.7) * (1.0 - track * 0.4) * (1.0 - is_water);
-	BACKLIGHT = vec3(0.10, 0.16, 0.26) * rim_mask * snow_w * (1.0 - is_water);
+	BACKLIGHT = vec3(0.14, 0.20, 0.30) * rim_mask * snow_w * (1.0 - is_water);
 
 	// Sun-aligned circular micro-facet ice crystal glitter on clean snow
 	if (snow_w > 0.25 && is_water < 0.2) {

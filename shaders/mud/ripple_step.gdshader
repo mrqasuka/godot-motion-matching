@@ -5,8 +5,8 @@ uniform sampler2D prev_wave_tex : filter_nearest, repeat_disable;
 uniform sampler2D impulse_tex : filter_linear, repeat_disable;
 uniform vec2 uv_scroll = vec2(0.0);
 uniform float texel_size = 0.001953125;
-uniform float damping = 0.968;
-uniform float wave_c2 = 0.26;
+uniform float damping = 0.985;
+uniform float wave_c2 = 0.29;
 uniform bool clear_all = false;
 
 vec2 read_wave(vec2 uv_coord) {
@@ -30,8 +30,8 @@ void fragment() {
 		float lap = (hl + hr + hd + hu) - 4.0 * c.x;
 		float next_h = (2.0 * c.x - c.y + wave_c2 * lap) * damping;
 
-		float imp = clamp(texture(impulse_tex, UV).r, 0.0, 1.5);
-		next_h -= imp * 0.65;
+		vec2 imp = clamp(texture(impulse_tex, UV).rg, vec2(0.0), vec2(1.5));
+		next_h += imp.g * 0.36 - imp.r * 0.82;
 
 		vec2 d_edge = abs(UV - vec2(0.5));
 		float sponge = 1.0 - smoothstep(0.41, 0.49, max(d_edge.x, d_edge.y));

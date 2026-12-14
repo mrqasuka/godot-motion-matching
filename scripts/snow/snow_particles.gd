@@ -150,10 +150,10 @@ func _setup_clod_pool() -> void:
 
 
 static func _make_clod_mesh() -> ArrayMesh:
-	# Compact irregular pebble-like snow clump (~2.5 cm diameter, natural faceted relief, never spiky)
+	# Irregular flattened fractured snow clod (~3.5 cm wide, natural faceted slab instead of round hailstone beads)
 	var sphere := SphereMesh.new()
-	sphere.radius = 0.013
-	sphere.height = 0.022
+	sphere.radius = 0.018
+	sphere.height = 0.016
 	sphere.radial_segments = 7
 	sphere.rings = 4
 	var src := ArrayMesh.new()
@@ -162,8 +162,8 @@ static func _make_clod_mesh() -> ArrayMesh:
 	mdt.create_from_surface(src, 0)
 	for i in mdt.get_vertex_count():
 		var v := mdt.get_vertex(i)
-		var lumpy := 0.80 + 0.32 * sin(v.x * 165.0 + v.z * 115.0) * cos(v.y * 140.0 - v.x * 95.0)
-		mdt.set_vertex(i, Vector3(v.x * lumpy * 1.12, v.y * lumpy * 0.85, v.z * lumpy))
+		var lumpy := 0.72 + 0.44 * sin(v.x * 145.0 + v.z * 115.0) * cos(v.y * 130.0 - v.x * 85.0)
+		mdt.set_vertex(i, Vector3(v.x * lumpy * 1.25, v.y * lumpy * 0.65, v.z * lumpy * 1.05))
 	var mesh := ArrayMesh.new()
 	mdt.commit_to_surface(mesh)
 	var st := SurfaceTool.new()
@@ -359,6 +359,11 @@ func _on_foley_event(e: Dictionary) -> void:
 		var v_min := 0.55 + speed * 0.14
 		var v_max := 1.15 + speed * 0.25
 		_trigger_burst(pos, v_min, v_max)
+
+
+func emit_shed_burst(pos: Vector3, strength := 0.6) -> void:
+	var s := clampf(strength, 0.25, 1.2)
+	_trigger_burst(pos, 0.35 * s, 0.90 * s)
 
 
 func _trigger_burst(pos: Vector3, v_min: float, v_max: float) -> void:

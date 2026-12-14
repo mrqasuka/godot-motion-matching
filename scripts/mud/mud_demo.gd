@@ -11,6 +11,7 @@ const MUD_MEADOW := preload("res://scripts/mud/mud_meadow.gd")
 const MUD_PARTICLES := preload("res://scripts/mud/mud_particles.gd")
 const GRADE_SHADER := preload("res://shaders/snow/cinematic_grade.gdshader")
 const MANNEQUIN_GEAR := preload("res://scripts/snow/mannequin_gear.gd")
+const CHARACTER_WEATHERING := preload("res://scripts/snow/character_weathering.gd")
 
 const SNOW_TEX := "res://assets/snow_forest/textures/"
 const MUD_TEX := "res://assets/mud_meadow/textures/"
@@ -29,6 +30,7 @@ var ground: INTERACTIVE_GROUND
 var meadow: MUD_MEADOW
 var particles: MUD_PARTICLES
 var player: Player
+var weathering: CHARACTER_WEATHERING
 
 var _world_env: WorldEnvironment
 var _pano_sky: Sky
@@ -73,7 +75,7 @@ func _ready() -> void:
 
 
 func _process(dt: float) -> void:
-	if not _gear_mats.is_empty() and player != null and is_instance_valid(player.character):
+	if weathering == null and not _gear_mats.is_empty() and player != null and is_instance_valid(player.character):
 		var gy := player.character.global_position.y
 		for gm: ShaderMaterial in _gear_mats:
 			gm.set_shader_parameter("ground_y", gy)
@@ -111,6 +113,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				get_viewport().set_input_as_handled()
 			KEY_X:
 				ground.clear_trails()
+				if weathering != null:
+					weathering.reset_weathering()
 				get_viewport().set_input_as_handled()
 
 
@@ -137,21 +141,21 @@ func _setup_lighting() -> void:
 
 	# Forward+ Screen-Space Reflections for glassy mirror mud puddles
 	env.ssr_enabled = true
-	env.ssr_max_steps = 96
+	env.ssr_max_steps = 64
 	env.ssr_fade_in = 0.08
 	env.ssr_fade_out = 1.6
 	env.ssr_depth_tolerance = 0.25
 
 	env.ssao_enabled = true
 	env.ssao_radius = 0.75
-	env.ssao_intensity = 2.0
+	env.ssao_intensity = 1.85
 	env.ssil_enabled = true
 	env.ssil_radius = 2.8
 	env.ssil_intensity = 0.65
 	env.glow_enabled = true
-	env.glow_intensity = 0.06
-	env.glow_bloom = 0.0
-	env.glow_hdr_threshold = 3.0
+	env.glow_intensity = 0.10
+	env.glow_bloom = 0.05
+	env.glow_hdr_threshold = 1.35
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_DEPTH
 	env.fog_density = 1.0
@@ -195,13 +199,13 @@ func _setup_quality() -> void:
 		return
 	var vp := get_viewport()
 	vp.use_taa = false
-	vp.msaa_3d = Viewport.MSAA_4X
-	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	vp.msaa_3d = Viewport.MSAA_2X
+	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 	vp.use_debanding = true
 	RenderingServer.directional_shadow_atlas_set_size(4096, true)
-	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_ULTRA, false, 0.5, 3, 50.0, 300.0)
-	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_HIGH, false, 0.5, 4, 50.0, 300.0)
-	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_ULTRA)
+	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_MEDIUM, true, 0.5, 2, 50.0, 260.0)
+	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_MEDIUM, true, 0.5, 3, 50.0, 260.0)
+	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 
 
 func _setup_ground_and_player() -> void:
@@ -210,6 +214,7 @@ func _setup_ground_and_player() -> void:
 	ground.is_mud_mode = true
 	ground.road_snow_y = 0.056
 	ground.water_level = 0.046
+	ground.surface_sampler = Callable(self, "_sample_mud_surface")
 	add_child(ground)
 
 	player = Player.new()
@@ -227,6 +232,14 @@ func _setup_ground_and_player() -> void:
 	player.camera_back_target = 4.2
 	_gear_mats = MANNEQUIN_GEAR.attach(player, true, ground.road_snow_y)
 
+	weathering = CHARACTER_WEATHERING.new()
+	weathering.mode_hint = "mud"
+	weathering.water_level = ground.water_level
+	weathering.surface_sampler = Callable(self, "_sample_mud_surface")
+	weathering.ground = ground
+	weathering.set_fallback_gear_mats(_gear_mats)
+	player.add_component(weathering)
+
 	ground.follow_target = player
 
 
@@ -237,6 +250,29 @@ func _setup_meadow_and_particles() -> void:
 	particles.name = "MudParticles"
 	add_child(particles)
 	particles.bind(player, ground, ground.water_level)
+	if weathering != null:
+		weathering.mud_particles = particles
+
+
+func _sample_mud_surface(x: float, z: float) -> Dictionary:
+	var dip := MUD_MEADOW._puddle_dip(x, z)
+	var wavy_edge := absf(x) - (2.3 + 0.45 * sin(z * 0.45 + 0.3) + 0.25 * cos(z * 0.9))
+	var bank := smoothstep(0.0, 2.8, wavy_edge) * 0.09
+	var h := maxf(MUD_MEADOW.ROAD_MUD + bank + MUD_MEADOW._rolling_hill_y(x, z) - dip, 0.010)
+	var water_depth := maxf(ground.water_level - h, 0.0) if ground != null else 0.0
+	var mud_w := clampf(1.0 - smoothstep(0.0, 2.2, wavy_edge), 0.15, 1.0)
+	var wet := clampf(0.45 * mud_w + smoothstep(0.0, 0.022, dip) * 0.55 + (0.40 if water_depth > 0.002 else 0.0), 0.0, 1.0)
+	return {
+		"height": h,
+		"bank_y": 0.0,
+		"snow": 0.0,
+		"mud": mud_w,
+		"gravel": 0.0,
+		"in_water": water_depth > 0.002,
+		"water_depth": water_depth,
+		"sheltered": false,
+		"wetness": wet,
+	}
 
 
 func _setup_boot_cam() -> void:
@@ -312,6 +348,7 @@ func _setup_hud() -> void:
 	_debug_trail_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_debug_trail_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
 	_debug_trail_rect.texture = ground.get_trail_texture()
+	_debug_trail_rect.material = INTERACTIVE_GROUND.create_debug_trail_material()
 	vbox.add_child(_debug_trail_rect)
 
 	var t2 := Label.new()

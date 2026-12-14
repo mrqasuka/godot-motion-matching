@@ -101,7 +101,8 @@ func generate_tree_list(terrain: ALPINE_TERRAIN, seed_val := 84721) -> Array:
 				return
 		var spread := rng.randf_range(spread_min, spread_max)
 		var trunk_r := rng.randf_range(0.24, 0.36)
-		var bare := 3.4 if rng.randf() < high_prob else 0.35
+		var near_clearing := p2.length() < 40.0
+		var bare := 3.4 if rng.randf() < high_prob else (1.25 if near_clearing else 0.35)
 		var y := force_y if force_y > -500.0 else (terrain.bank_height_at(x, z) - 0.10)
 		# Keep ENE sunward corridor slightly shorter (11-14.5 m) so warm afternoon sun floods the clearing
 		var sun_corridor := (x > 14.0 and z < 16.0 and z > -32.0)
@@ -266,11 +267,11 @@ func _build_spruce_forest(rng: RandomNumberGenerator) -> void:
 		for at: Vector2i in cells:
 			var label := "T%d_%s%d_%d_%d" % [key[0], "High" if key[1] else "Low", key[2], at.x, at.y]
 			var trees_here := _multi("Spruces_" + label, meshes[key], cells[at])
-			# Keep perimeter forest rendered even from elevated tactical overview
-			trees_here.visibility_range_end = 0.0
+			trees_here.visibility_range_end = 130.0
 			add_child(trees_here)
 			var shade := _multi("CanopyShadow_" + label, cones, cells[at])
 			shade.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+			shade.visibility_range_end = 92.0
 			add_child(shade)
 
 

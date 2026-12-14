@@ -18,6 +18,7 @@ const GRADE_SHADER := preload("res://shaders/snow/cinematic_grade.gdshader")
 const ALPINE_FLAKE_SHADER := preload("res://shaders/alpine/alpine_snowflake.gdshader")
 const ALPINE_SKY_SHADER := preload("res://shaders/alpine/alpine_sky.gdshader")
 const MANNEQUIN_GEAR := preload("res://scripts/snow/mannequin_gear.gd")
+const CHARACTER_WEATHERING := preload("res://scripts/snow/character_weathering.gd")
 
 const SNOW_TEX := "res://assets/snow_forest/textures/"
 const ALPINE_TEX := "res://assets/alpine_outpost/textures/"
@@ -42,6 +43,7 @@ var mud_particles: MUD_PARTICLES
 var snowfall: SNOW_FALL
 var spindrift: SNOW_SPINDRIFT
 var player: Player
+var weathering: CHARACTER_WEATHERING
 
 var _world_env: WorldEnvironment
 var _proc_sky: Sky
@@ -129,7 +131,7 @@ func _has_standing_headroom(ch: GaspCharacter) -> bool:
 
 
 func _process(dt: float) -> void:
-	if not _gear_mats.is_empty() and player != null and is_instance_valid(player.character):
+	if weathering == null and not _gear_mats.is_empty() and player != null and is_instance_valid(player.character):
 		var pos := player.character.global_position
 		var s := terrain.sample(pos.x, pos.z)
 		var target_snow := clampf(float(s.snow) * 0.90, 0.05, 0.95)
@@ -174,6 +176,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				ground.clear_trails()
 				if snow_particles != null:
 					snow_particles.clear_dynamic_chunks()
+				if weathering != null:
+					weathering.reset_weathering()
 				get_viewport().set_input_as_handled()
 
 
@@ -215,24 +219,24 @@ func _setup_lighting() -> void:
 	env.tonemap_mode = Environment.TONE_MAPPER_AGX
 	env.tonemap_exposure = 0.99
 
-	# Forward+ SSR for glassy mirror rainwater puddles
+	# Forward+ SSR for glassy mirror rainwater puddles (64 steps: 2x faster, crisp puddle reflections)
 	env.ssr_enabled = true
-	env.ssr_max_steps = 128
+	env.ssr_max_steps = 64
 	env.ssr_fade_in = 0.02
 	env.ssr_fade_out = 2.0
 	env.ssr_depth_tolerance = 0.85
 
 	env.ssao_enabled = true
 	env.ssao_radius = 0.60
-	env.ssao_intensity = 1.80
-	env.ssao_power = 1.35
+	env.ssao_intensity = 1.65
+	env.ssao_power = 1.30
 	env.ssil_enabled = true
-	env.ssil_radius = 3.4
-	env.ssil_intensity = 0.78
+	env.ssil_radius = 3.2
+	env.ssil_intensity = 0.72
 	env.glow_enabled = true
-	env.glow_intensity = 0.04
-	env.glow_bloom = 0.0
-	env.glow_hdr_threshold = 2.2
+	env.glow_intensity = 0.09
+	env.glow_bloom = 0.04
+	env.glow_hdr_threshold = 1.35
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_DEPTH
 	env.fog_density = 0.22
@@ -296,13 +300,13 @@ func _setup_quality() -> void:
 		return
 	var vp := get_viewport()
 	vp.use_taa = false
-	vp.msaa_3d = Viewport.MSAA_4X
-	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	vp.msaa_3d = Viewport.MSAA_2X
+	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 	vp.use_debanding = true
 	RenderingServer.directional_shadow_atlas_set_size(4096, true)
-	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_ULTRA, false, 0.5, 3, 50.0, 300.0)
-	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_HIGH, false, 0.5, 4, 50.0, 300.0)
-	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_ULTRA)
+	RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_MEDIUM, true, 0.5, 2, 50.0, 260.0)
+	RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_MEDIUM, true, 0.5, 3, 50.0, 260.0)
+	RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM)
 
 
 func _setup_world_and_player() -> void:
@@ -329,6 +333,7 @@ func _setup_world_and_player() -> void:
 	ground.water_level = ALPINE_TERRAIN.WATER_LEVEL
 	ground.ground_height_sampler = Callable(terrain, "bank_height_at")
 	ground.puddle_ripple_sampler = Callable(terrain, "is_puddle_ripple_at")
+	ground.surface_sampler = Callable(terrain, "sample")
 	add_child(ground)
 
 	terrain.build_terrain(tree_list, ground.get_coarse_material())
@@ -455,6 +460,23 @@ func _setup_atmosphere_and_particles() -> void:
 	add_child(mud_particles)
 	mud_particles.bind(player, ground, ALPINE_TERRAIN.WATER_LEVEL)
 
+	weathering = CHARACTER_WEATHERING.new()
+	weathering.name = "CharacterWeathering"
+	weathering.mode_hint = "alpine"
+	weathering.water_level = ALPINE_TERRAIN.WATER_LEVEL
+	weathering.ground = ground
+	weathering.snow_particles = snow_particles
+	weathering.mud_particles = mud_particles
+	weathering.surface_sampler = func(x: float, z: float) -> Dictionary:
+		var s := terrain.sample(x, z)
+		s["sheltered"] = terrain.is_under_shed(x, z)
+		s["water_depth"] = maxf(0.0, ALPINE_TERRAIN.WATER_LEVEL - float(s.height)) if bool(s.in_water) else 0.0
+		return s
+	weathering.snowfall_active_getter = func() -> bool:
+		return snowfall != null and snowfall.visible
+	weathering.set_fallback_gear_mats(_gear_mats)
+	player.add_component(weathering)
+
 
 func _setup_boot_cam() -> void:
 	_boot_cam = Camera3D.new()
@@ -530,6 +552,7 @@ func _setup_hud() -> void:
 	_debug_trail_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_debug_trail_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
 	_debug_trail_rect.texture = ground.get_trail_texture()
+	_debug_trail_rect.material = INTERACTIVE_GROUND.create_debug_trail_material()
 	vbox.add_child(_debug_trail_rect)
 
 	var t2 := Label.new()
@@ -596,30 +619,30 @@ func apply_sky_preset(preset: int) -> void:
 			_sky_mat.set_shader_parameter("sky_energy", 1.04)
 			_sky_mat.set_shader_parameter("cloud_coverage", 0.44)
 			_sky_mat.set_shader_parameter("cloud_warmth", 0.24)
-			env.ambient_light_energy = 0.52
-			env.tonemap_exposure = 0.99
-			env.adjustment_contrast = 1.04
-			env.adjustment_saturation = 1.03
-			env.fog_light_color = Color(0.72, 0.76, 0.82)
-			env.fog_density = 0.22
+			env.ambient_light_energy = 0.62
+			env.tonemap_exposure = 1.04
+			env.adjustment_contrast = 1.05
+			env.adjustment_saturation = 1.04
+			env.fog_light_color = Color(0.76, 0.78, 0.82)
+			env.fog_density = 0.20
 			env.fog_depth_begin = 38.0
 			env.fog_depth_end = 165.0
 			env.fog_sky_affect = 0.04
-			env.volumetric_fog_density = 0.0007
-			env.volumetric_fog_albedo = Color(0.86, 0.84, 0.80)
+			env.volumetric_fog_density = 0.0008
+			env.volumetric_fog_albedo = Color(0.92, 0.87, 0.78)
 			env.volumetric_fog_sky_affect = 0.04
 			_mist_mat.density = 0.004
-			_mist_mat.albedo = Color(0.84, 0.86, 0.88)
+			_mist_mat.albedo = Color(0.86, 0.87, 0.88)
 
-			# ENE side-raking afternoon sun (~28 deg elevation) lighting the mud road, Sawmill Dock, Shed & player cleanly
-			_sun_light.rotation_degrees = Vector3(-28.0, 84.0, 0.0)
-			_sun_light.light_color = Color(1.0, 0.91, 0.78)
-			_sun_light.light_energy = 3.00
-			_sun_light.shadow_blur = 0.26
-			_sun_light.light_volumetric_fog_energy = 1.0
-			_fill_light.rotation_degrees = Vector3(-55.0, -98.0, 0.0)
-			_fill_light.light_color = Color(0.58, 0.75, 0.98)
-			_fill_light.light_energy = 0.26
+			# Low warm golden raking afternoon sun (~21 deg elevation) carving long sculptural shadows & warm rim highlights
+			_sun_light.rotation_degrees = Vector3(-21.0, 96.0, 0.0)
+			_sun_light.light_color = Color(1.0, 0.89, 0.72)
+			_sun_light.light_energy = 3.35
+			_sun_light.shadow_blur = 0.28
+			_sun_light.light_volumetric_fog_energy = 1.2
+			_fill_light.rotation_degrees = Vector3(-52.0, -84.0, 0.0)
+			_fill_light.light_color = Color(0.62, 0.78, 1.0)
+			_fill_light.light_energy = 0.36
 			_bounce_light.light_energy = 0.0
 			if snowfall != null:
 				snowfall.visible = false

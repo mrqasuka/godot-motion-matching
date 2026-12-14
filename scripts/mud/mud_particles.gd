@@ -23,9 +23,9 @@ func _ready() -> void:
 
 func _setup_spray_pool() -> void:
 	var rad_grad := Gradient.new()
-	rad_grad.set_color(0, Color(0.95, 0.92, 0.86, 0.78))
-	rad_grad.set_color(0.5, Color(0.86, 0.84, 0.78, 0.38))
-	rad_grad.set_color(1, Color(0.78, 0.76, 0.72, 0.0))
+	rad_grad.set_color(0, Color(0.88, 0.84, 0.76, 0.42))
+	rad_grad.set_color(0.45, Color(0.76, 0.72, 0.64, 0.18))
+	rad_grad.set_color(1, Color(0.66, 0.62, 0.56, 0.0))
 	var puff_tex := GradientTexture2D.new()
 	puff_tex.width = 64
 	puff_tex.height = 64
@@ -55,8 +55,8 @@ func _setup_spray_pool() -> void:
 	scale_tex.curve = scale_curve
 
 	var col_grad := Gradient.new()
-	col_grad.set_color(0, Color(0.95, 0.92, 0.85, 0.58))
-	col_grad.set_color(1, Color(0.72, 0.68, 0.60, 0.0))
+	col_grad.set_color(0, Color(0.86, 0.82, 0.74, 0.34))
+	col_grad.set_color(1, Color(0.64, 0.60, 0.52, 0.0))
 	var col_tex := GradientTexture1D.new()
 	col_tex.gradient = col_grad
 
@@ -116,17 +116,16 @@ func _setup_drop_pool() -> void:
 		p.visibility_aabb = AABB(Vector3(-4, -2, -4), Vector3(8, 5, 8))
 
 		var proc := ParticleProcessMaterial.new()
+		proc.particle_flag_align_y = true
 		proc.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
-		proc.emission_sphere_radius = 0.08
+		proc.emission_sphere_radius = 0.09
 		proc.direction = Vector3(0.0, 1.0, 0.0)
-		proc.spread = 52.0
-		proc.initial_velocity_min = 0.9
-		proc.initial_velocity_max = 2.3
+		proc.spread = 54.0
+		proc.initial_velocity_min = 0.95
+		proc.initial_velocity_max = 2.4
 		proc.gravity = Vector3(0.0, -11.5, 0.0)
-		proc.angular_velocity_min = -280.0
-		proc.angular_velocity_max = 280.0
-		proc.scale_min = 0.35
-		proc.scale_max = 0.85
+		proc.scale_min = 0.55
+		proc.scale_max = 1.25
 		proc.scale_curve = scale_tex
 		p.process_material = proc
 		p.draw_pass_1 = drop_mesh
@@ -136,17 +135,32 @@ func _setup_drop_pool() -> void:
 
 
 static func _make_droplet_mesh() -> ArrayMesh:
-	var sphere := SphereMesh.new()
-	sphere.radius = 0.011
-	sphere.height = 0.022
-	sphere.radial_segments = 6
-	sphere.rings = 4
+	# Elongated velocity-aligned splash streak/teardrop (replaces round black marble spheres)
+	var cyl := SphereMesh.new()
+	cyl.radius = 0.0045
+	cyl.height = 0.036
+	cyl.radial_segments = 6
+	cyl.rings = 4
+	var src := ArrayMesh.new()
+	src.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, cyl.get_mesh_arrays())
+	var mdt := MeshDataTool.new()
+	mdt.create_from_surface(src, 0)
+	for i in mdt.get_vertex_count():
+		var v := mdt.get_vertex(i)
+		var t := clampf((v.y + 0.018) / 0.036, 0.0, 1.0)
+		var taper := lerpf(0.32, 1.22, t)
+		var jitter := 0.86 + 0.28 * sin(v.x * 240.0 + v.y * 130.0)
+		mdt.set_vertex(i, Vector3(v.x * taper * jitter, v.y, v.z * taper * jitter))
+	var mesh := ArrayMesh.new()
+	mdt.commit_to_surface(mesh)
 	var st := SurfaceTool.new()
-	st.create_from(sphere, 0)
+	st.create_from(mesh, 0)
+	st.generate_normals()
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.11, 0.08, 0.055)
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(0.14, 0.105, 0.072, 0.76)
 	mat.roughness = 0.14
-	mat.metallic_specular = 0.65
+	mat.metallic_specular = 0.68
 	st.set_material(mat)
 	return st.commit()
 
@@ -213,6 +227,11 @@ func _on_foley_event(e: Dictionary) -> void:
 		var gy := float(ground_height_sampler.call(pos.x, pos.z)) if ground_height_sampler.is_valid() else 0.0
 		pos.y = gy + ground_y + 0.025
 		_trigger_burst(pos, 1.3, 2.7)
+
+
+func emit_shed_burst(pos: Vector3, strength := 0.6, _is_dry := false) -> void:
+	var s := clampf(strength, 0.25, 1.2)
+	_trigger_burst(pos, 0.35 * s, 0.95 * s)
 
 
 func _trigger_burst(pos: Vector3, v_min: float, v_max: float) -> void:

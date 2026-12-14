@@ -25,10 +25,10 @@ const MIN_STEP_INTERVAL := 0.24
 const MIN_STEP_DIST := 0.22
 const SLIDE_EMIT_DIST := 0.14
 const PRINT_SIZE := Vector2(0.32, 0.155)
-const LOW_PELVIS := 0.78
+const LOW_PELVIS := 0.70
 const PRESS_BELOW := 0.12
 const RESTAMP := 0.04
-const SWEEP_STEP := 0.036
+const SWEEP_STEP := 0.032
 
 signal foot_stamped(world_pos: Vector3, side: int, forward_xz: Vector2, strength: float)
 signal slide_carved(world_pos: Vector3, forward_xz: Vector2)
@@ -49,11 +49,11 @@ const BODY_PARTS := [
 ]
 const HEAD_LENGTH := 0.18
 
-@export var hero_world_size := 5.5
-@export var hero_subdivisions := 440
+@export var hero_world_size := 7.0
+@export var hero_subdivisions := 320
 @export var trail_world_size := 20.0
 @export var trail_resolution := 2048
-@export var patch_subdivisions := 256
+@export var patch_subdivisions := 224
 @export var road_snow_y := 0.075
 @export var recovery_rate := 0.0
 @export var follow_target: Node3D
@@ -61,12 +61,14 @@ const HEAD_LENGTH := 0.18
 @export var is_combined_mode := false
 @export var hero_cast_shadow := true
 @export var water_level := 0.046
-@export var ripple_world_size := 12.0
+@export var ripple_world_size := 10.0
 @export var ripple_resolution := 512
 
 var custom_ground_shader: Shader = null
 var ground_height_sampler: Callable
 var puddle_ripple_sampler: Callable
+var surface_sampler: Callable
+var boot_mud_getter: Callable
 var _splat_tex: Texture2D
 var _splat_rect := Vector4.ZERO
 var _extra_shader_params := {}
@@ -105,6 +107,8 @@ var _surface_params := {}
 var _boot_tex_l: Texture2D
 var _boot_tex_r: Texture2D
 var _disc_tex: ImageTexture
+var _slide_disc_tex: ImageTexture
+var _ring_tex: ImageTexture
 
 const MAX_FOOTPRINTS := 64
 var _fp_img: Image
@@ -121,6 +125,7 @@ var _clock := 0.0
 var _marks: Array = []
 var _drew_last_frame := false
 var _foot_ready := [false, false]
+var _foot_plow_prev := [Vector2.INF, Vector2.INF]
 var _last_stamp_time := [-10.0, -10.0]
 var _last_stamp_pos := [Vector2(INF, INF), Vector2(INF, INF)]
 var _last_slide_emit_pos := Vector2(INF, INF)
@@ -135,6 +140,8 @@ func _ready() -> void:
 	_boot_tex_l = load(GEAR_TEX_DIR + "boot_sole_l.png") if ResourceLoader.exists(GEAR_TEX_DIR + "boot_sole_l.png") else _make_boot_texture(false)
 	_boot_tex_r = load(GEAR_TEX_DIR + "boot_sole_r.png") if ResourceLoader.exists(GEAR_TEX_DIR + "boot_sole_r.png") else _make_boot_texture(true)
 	_disc_tex = _make_soft_disc_texture()
+	_slide_disc_tex = _make_slide_disc_texture()
+	_ring_tex = _make_ring_wave_texture()
 	_fp_img = Image.create_empty(MAX_FOOTPRINTS, 2, false, Image.FORMAT_RGBAF)
 	_fp_img.fill(Color(0.0, 0.0, 0.0, 0.0))
 	_fp_tex = ImageTexture.create_from_image(_fp_img)
@@ -162,7 +169,7 @@ func _build_stamp_pipeline() -> void:
 	_stamp_vp.disable_3d = true
 	_stamp_vp.use_hdr_2d = true
 	_stamp_vp.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
-	_stamp_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_stamp_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 	add_child(_stamp_vp)
 
 	var bg := ColorRect.new()
@@ -213,8 +220,9 @@ func _build_filter_pipeline() -> void:
 	_filter_vp.size = Vector2i(trail_resolution, trail_resolution)
 	_filter_vp.disable_3d = true
 	_filter_vp.use_hdr_2d = true
+	_filter_vp.transparent_bg = true
 	_filter_vp.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
-	_filter_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_filter_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 	add_child(_filter_vp)
 
 	_filter_mat = ShaderMaterial.new()
@@ -236,7 +244,7 @@ func _build_ripple_pipeline() -> void:
 	_ripple_imp_vp.disable_3d = true
 	_ripple_imp_vp.use_hdr_2d = true
 	_ripple_imp_vp.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
-	_ripple_imp_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_ripple_imp_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 	add_child(_ripple_imp_vp)
 
 	var bg := ColorRect.new()
@@ -405,29 +413,34 @@ func _process(dt: float) -> void:
 	_mid_mesh.global_position = world_center
 
 	_collect_stamps()
-	if not _marks.is_empty() or _drew_last_frame:
+	var stamps_dirty := (not _marks.is_empty()) or _drew_last_frame
+	if stamps_dirty:
 		_pen.queue_redraw()
+		_stamp_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 	var uv_scroll := delta_world / trail_world_size
-	var src_idx := _ping_index
-	var dst_idx := 1 - _ping_index
-	var src_vp := _trail_vps[src_idx]
-	var dst_vp := _trail_vps[dst_idx]
-	var dst_mat := _trail_mats[dst_idx]
+	var trail_dirty := stamps_dirty or (delta_world.length_squared() > 1e-10) or (_clear_frames > 0) or (recovery_rate > 0.0) or (_frames < 4)
+	if trail_dirty:
+		var src_idx := _ping_index
+		var dst_idx := 1 - _ping_index
+		var src_vp := _trail_vps[src_idx]
+		var dst_vp := _trail_vps[dst_idx]
+		var dst_mat := _trail_mats[dst_idx]
 
-	dst_mat.set_shader_parameter("prev_trail_tex", src_vp.get_texture())
-	dst_mat.set_shader_parameter("stamp_tex", _stamp_vp.get_texture())
-	dst_mat.set_shader_parameter("uv_scroll", uv_scroll)
-	dst_mat.set_shader_parameter("recovery_rate", recovery_rate)
-	dst_mat.set_shader_parameter("clear_all", _clear_frames > 0)
+		dst_mat.set_shader_parameter("prev_trail_tex", src_vp.get_texture())
+		dst_mat.set_shader_parameter("stamp_tex", _stamp_vp.get_texture())
+		dst_mat.set_shader_parameter("uv_scroll", uv_scroll)
+		dst_mat.set_shader_parameter("recovery_rate", recovery_rate)
+		dst_mat.set_shader_parameter("clear_all", _clear_frames > 0)
 
-	src_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	dst_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
-	_ping_index = dst_idx
+		src_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		dst_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		_ping_index = dst_idx
 
-	_filter_mat.set_shader_parameter("raw_trail_tex", dst_vp.get_texture())
-	for mat: ShaderMaterial in [_hero_mat, _mid_mat, _coarse_mat] + _follower_mats:
-		mat.set_shader_parameter("trail_center", _snapped_center)
+		_filter_mat.set_shader_parameter("raw_trail_tex", dst_vp.get_texture())
+		_filter_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		for mat: ShaderMaterial in [_hero_mat, _mid_mat, _coarse_mat] + _follower_mats:
+			mat.set_shader_parameter("trail_center", _snapped_center)
 
 	if (is_mud_mode or is_combined_mode) and not _ripple_vps.is_empty():
 		var new_rc := Vector2(
@@ -442,6 +455,7 @@ func _process(dt: float) -> void:
 
 		if not _ripple_marks.is_empty() or _ripple_drew_last:
 			_ripple_pen.queue_redraw()
+			_ripple_imp_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 		var r_src := _ripple_ping
 		var r_dst := 1 - _ripple_ping
@@ -508,8 +522,31 @@ func _collect_stamps() -> void:
 			var foot_pos := (sk.global_transform * sk.get_bone_global_pose(fi)).origin
 			var ball_h := ball_pos.y - _sample_floor_y(ball_pos.x, ball_pos.z)
 
-			if _can_ripple_at(ball_pos.x, ball_pos.z) and ball_h < water_level + 0.025 and p.character.speed_2d() > 45.0:
-				queue_ripple_impulse(Vector2(ball_pos.x, ball_pos.z), 0.16, 0.24)
+			if _can_ripple_at(ball_pos.x, ball_pos.z) and _is_foot_in_water(ball_pos) and p.character.speed_2d() > 35.0:
+				queue_ripple_impulse(Vector2(ball_pos.x, ball_pos.z), 0.22, 0.34)
+
+			# Deep-snow foot-drag plowing: swinging boots brush a shallow furrow through deep fluffy snow
+			# connecting the deep boot pits with puffy displaced ridges (just like real deep powder).
+			var snow_w := _query_snow_weight(ball_pos.x, ball_pos.z)
+			if snow_w > 0.55 and p.character.speed_2d() > 55.0 and ball_h < road_snow_y + 0.045:
+				var f_xz := Vector2((foot_pos.x + ball_pos.x) * 0.5, (foot_pos.z + ball_pos.z) * 0.5)
+				var prev_f: Vector2 = _foot_plow_prev[side]
+				if prev_f != Vector2.INF:
+					var d := prev_f.distance_to(f_xz)
+					if d >= 0.045 and d < 0.75:
+						var ang := (f_xz - prev_f).angle()
+						var steps := maxi(1, int(ceilf(d / 0.045)))
+						var mud_c := _query_mud_carry(side) * 0.55
+						for s in range(1, steps + 1):
+							var q := prev_f.lerp(f_xz, float(s) / float(steps))
+							_queue_world_mark(q, ang, Vector2(0.165, 0.135), _slide_disc_tex, 0.36, mud_c)
+						_foot_plow_prev[side] = f_xz
+					elif d >= 0.75:
+						_foot_plow_prev[side] = f_xz
+				else:
+					_foot_plow_prev[side] = f_xz
+			else:
+				_foot_plow_prev[side] = Vector2.INF
 
 			var contact_val := -1.0
 			if foot_lock != null and "contact" in foot_lock:
@@ -528,6 +565,7 @@ func _collect_stamps() -> void:
 					_try_stamp_foot(foot_pos, ball_pos, side, 1.0, false)
 	elif in_air and not is_rag:
 		_foot_ready = [false, false]
+		_foot_plow_prev = [Vector2.INF, Vector2.INF]
 
 	if is_sliding and not is_rag and not in_air:
 		var slide_xz := Vector2(p.character.global_position.x, p.character.global_position.z)
@@ -549,8 +587,13 @@ func _collect_stamps() -> void:
 	var pelvis_y := INF
 	if pelvis_idx >= 0:
 		pelvis_y = (sk.global_transform * sk.get_bone_global_pose(pelvis_idx)).origin.y
-	if is_rag or is_sliding or (not in_air and (pelvis_y - ground_y) < LOW_PELVIS):
+	var is_low_crouch := (p.character.stance == GaspCharacter.Stance.CROUCH and not in_air and (pelvis_y - ground_y) < LOW_PELVIS)
+	if is_rag or is_sliding or is_low_crouch:
 		var xform := sk.global_transform
+		var sweep_tex := _slide_disc_tex if is_sliding else _disc_tex
+		var width_mul := 2.45 if is_sliding else 2.0
+		var sweep_str := 0.66 if is_sliding else 0.72
+		var mud_carry := _query_mud_carry(-1)
 		for i in BODY_PARTS.size():
 			var part: Array = BODY_PARTS[i]
 			var ia := sk.find_bone(part[0])
@@ -572,7 +615,7 @@ func _collect_stamps() -> void:
 			if minf(a.y, b.y) - radius - ground_y < PRESS_BELOW:
 				var mid := Vector2((a.x + b.x) * 0.5, (a.z + b.z) * 0.5)
 				var along := Vector2(b.x - a.x, b.z - a.z)
-				var cap_size := Vector2(along.length() + radius * 2.0, radius * 2.0)
+				var cap_size := Vector2(along.length() + radius * width_mul, radius * width_mul)
 				var angle := along.angle() if along.length() > 0.01 else 0.0
 				var prev := _part_prev[i]
 				if prev != Vector2.INF:
@@ -581,13 +624,13 @@ func _collect_stamps() -> void:
 						var steps := maxi(1, int(ceilf(dist / SWEEP_STEP)))
 						for s in range(1, steps + 1):
 							var pos := prev.lerp(mid, float(s) / float(steps))
-							_queue_world_mark(pos, angle, cap_size, _disc_tex, 0.72)
+							_queue_world_mark(pos, angle, cap_size, sweep_tex, sweep_str, mud_carry)
 						_part_prev[i] = mid
 					elif dist >= 1.5:
-						_queue_world_mark(mid, angle, cap_size, _disc_tex, 0.72)
+						_queue_world_mark(mid, angle, cap_size, sweep_tex, sweep_str, mud_carry)
 						_part_prev[i] = mid
 				else:
-					_queue_world_mark(mid, angle, cap_size, _disc_tex, 0.75)
+					_queue_world_mark(mid, angle, cap_size, sweep_tex, sweep_str + 0.04, mud_carry)
 					_part_prev[i] = mid
 	else:
 		if _part_prev[0] != Vector2.INF:
@@ -636,7 +679,8 @@ func _try_stamp_foot(foot_pos: Vector3, ball_pos: Vector3, side: int, strength: 
 			return false
 	var angle := dir.angle() if dir.length_squared() > 0.0001 else 0.0
 	var tex := _boot_tex_l if side == 0 else _boot_tex_r
-	_queue_world_mark(center, angle, PRINT_SIZE, tex, strength)
+	var mud_carry := _query_mud_carry(side)
+	_queue_world_mark(center, angle, PRINT_SIZE, tex, strength, mud_carry)
 
 	var gait_bias := 0.0
 	if not (force and strength > 1.05) and is_instance_valid(follow_target) and follow_target is Player:
@@ -648,9 +692,36 @@ func _try_stamp_foot(foot_pos: Vector3, ball_pos: Vector3, side: int, strength: 
 	_last_stamp_pos[side] = center
 	_foot_ready[side] = false
 	if _can_ripple_at(center.x, center.y):
-		queue_ripple_impulse(center, 0.24, clampf(strength * 0.95, 0.4, 1.25))
+		queue_ripple_impulse(center, 0.30, clampf(strength * 1.15, 0.55, 1.40))
 	foot_stamped.emit(Vector3(center.x, _sample_floor_y(center.x, center.y) + road_snow_y, center.y), side, fwd, strength)
 	return true
+
+
+func _query_mud_carry(side: int) -> float:
+	if boot_mud_getter.is_valid():
+		return clampf(float(boot_mud_getter.call(side)), 0.0, 1.0)
+	return 0.0
+
+
+func _query_snow_weight(x: float, z: float) -> float:
+	if surface_sampler.is_valid():
+		var s: Dictionary = surface_sampler.call(x, z)
+		return float(s.get("snow", 0.0))
+	return 0.0 if is_mud_mode else 1.0
+
+
+func _is_foot_in_water(ball_pos: Vector3) -> bool:
+	if surface_sampler.is_valid():
+		var s: Dictionary = surface_sampler.call(ball_pos.x, ball_pos.z)
+		var surf_h := float(s.get("height", 0.0))
+		var bank_y := float(s.get("bank_y", 0.0))
+		var in_w := bool(s.get("in_water", false))
+		var p_allow := float(s.get("puddle_allow", 0.0))
+		if in_w or (p_allow > 0.35 and surf_h < water_level + 0.018):
+			return (ball_pos.y - bank_y) < water_level + 0.095
+		return false
+	var ball_h := ball_pos.y - _sample_floor_y(ball_pos.x, ball_pos.z)
+	return ball_h < water_level + 0.055
 
 
 func _sample_floor_y(x: float, z: float) -> float:
@@ -699,18 +770,18 @@ func _draw_ripple_marks() -> void:
 		var px_pos: Vector2 = m[0]
 		var px_size: Vector2 = m[1]
 		var strength: float = m[2]
-		_ripple_pen.draw_texture_rect(_disc_tex, Rect2(px_pos - px_size * 0.5, px_size), false, Color(strength, 0.0, 0.0, 1.0))
+		_ripple_pen.draw_texture_rect(_ring_tex, Rect2(px_pos - px_size * 0.5, px_size), false, Color(strength, strength, 0.0, 1.0))
 	_ripple_drew_last = not _ripple_marks.is_empty()
 	_ripple_marks.clear()
 
 
-func _queue_world_mark(world_xz: Vector2, angle: float, size_m: Vector2, tex: Texture2D, strength: float) -> void:
+func _queue_world_mark(world_xz: Vector2, angle: float, size_m: Vector2, tex: Texture2D, strength: float, mud_carry := 0.0) -> void:
 	var uv := (world_xz - _snapped_center) / trail_world_size + Vector2(0.5, 0.5)
 	if uv.x < -0.05 or uv.y < -0.05 or uv.x > 1.05 or uv.y > 1.05:
 		return
 	var px_pos := uv * float(trail_resolution)
 	var px_size := (size_m / trail_world_size) * float(trail_resolution)
-	_marks.append([px_pos, angle, px_size, tex, strength])
+	_marks.append([px_pos, angle, px_size, tex, strength, mud_carry])
 
 
 func _draw_marks() -> void:
@@ -720,8 +791,9 @@ func _draw_marks() -> void:
 		var px_size: Vector2 = m[2]
 		var tex: Texture2D = m[3]
 		var strength: float = m[4]
+		var mud_carry: float = m[5]
 		_pen.draw_set_transform(px_pos, angle)
-		_pen.draw_texture_rect(tex, Rect2(-px_size * 0.5, px_size), false, Color(strength, 0.0, 0.0, 1.0))
+		_pen.draw_texture_rect(tex, Rect2(-px_size * 0.5, px_size), false, Color(strength, mud_carry, 0.0, 1.0))
 	_pen.draw_set_transform(Vector2.ZERO)
 	_drew_last_frame = not _marks.is_empty()
 	_marks.clear()
@@ -800,7 +872,9 @@ func clear_trails() -> void:
 	_last_stamp_time = [-10.0, -10.0]
 	_last_stamp_pos = [Vector2(INF, INF), Vector2(INF, INF)]
 	_foot_ready = [false, false]
+	_foot_plow_prev = [Vector2.INF, Vector2.INF]
 	_last_slide_emit_pos = Vector2(INF, INF)
+	_part_prev.fill(Vector2.INF)
 	_fp_write_idx = 0
 	_fp_count = 0
 	if _fp_img != null and _fp_tex != null:
@@ -826,48 +900,50 @@ func set_surface_preset(mode_name: String) -> void:
 	if mode_name == "alpine_combined":
 		params = {
 			"water_level": water_level,
-			"disp_amplitude": 0.025,
-			"mound_amplitude": 0.026,
-			"lump_amplitude": 0.018,
-			"crust_strength": 0.015,
-			"trench_depth": 0.125,
+			"disp_amplitude": 0.028,
+			"mound_amplitude": 0.032,
+			"lump_amplitude": 0.022,
+			"crust_strength": 0.017,
+			"trench_depth": 0.148,
 			"track_floor": 0.002,
-			"rim_height": 0.044,
-			"snow_color": Color(0.95, 0.97, 1.0),
-			"trodden_color": Color(0.54, 0.65, 0.82),
-			"rim_color": Color(0.99, 0.995, 1.0),
-			"shaded_color": Color(0.46, 0.58, 0.78),
-			"sparkle_strength": 0.88,
-			"sss_strength": 0.30,
+			"rim_height": 0.082,
+			"rim_power": 0.74,
+			"normal_strength": 2.05,
+			"snow_color": Color(0.96, 0.98, 1.0),
+			"trodden_color": Color(0.50, 0.62, 0.80),
+			"rim_color": Color(1.0, 1.0, 1.0),
+			"shaded_color": Color(0.42, 0.55, 0.76),
+			"sparkle_strength": 1.15,
+			"sss_strength": 0.42,
 		}
 	elif mode_name == "mud":
 		params = {
 			"water_level": water_level,
-			"disp_amplitude": 0.024,
-			"mound_amplitude": 0.020,
-			"lump_amplitude": 0.015,
-			"crust_strength": 0.012,
-			"trench_depth": 0.055,
+			"disp_amplitude": 0.028,
+			"mound_amplitude": 0.022,
+			"lump_amplitude": 0.018,
+			"crust_strength": 0.017,
+			"trench_depth": 0.085,
 			"track_floor": 0.002,
-			"rim_height": 0.028,
+			"rim_height": 0.048,
 		}
 	else:
 		params = {
 			"surface_mode": 0,
-			"disp_amplitude": 0.026,
-			"mound_amplitude": 0.032,
-			"lump_amplitude": 0.022,
-			"crust_strength": 0.016,
-			"trench_depth": 0.14,
+			"disp_amplitude": 0.028,
+			"mound_amplitude": 0.036,
+			"lump_amplitude": 0.026,
+			"crust_strength": 0.018,
+			"trench_depth": 0.165,
 			"track_floor": 0.002,
-			"rim_height": 0.048,
-			"snow_color": Color(0.95, 0.97, 1.0),
-			"trodden_color": Color(0.55, 0.66, 0.84),
-			"rim_color": Color(0.99, 0.995, 1.0),
-			"shaded_color": Color(0.46, 0.58, 0.78),
+			"rim_height": 0.088,
+			"snow_color": Color(0.96, 0.98, 1.0),
+			"trodden_color": Color(0.50, 0.62, 0.82),
+			"rim_color": Color(1.0, 1.0, 1.0),
+			"shaded_color": Color(0.42, 0.55, 0.78),
 			"slush_max": 0.0,
-			"sparkle_strength": 0.85,
-			"sss_strength": 0.30,
+			"sparkle_strength": 1.15,
+			"sss_strength": 0.42,
 		}
 	_surface_params = params
 	for mat: ShaderMaterial in [_hero_mat, _mid_mat, _coarse_mat] + _follower_mats:
@@ -915,6 +991,43 @@ static func _make_soft_disc_texture() -> ImageTexture:
 			var val := 1.0 - _smoothstep(0.35, 1.0, r)
 			img.set_pixel(x, y, Color(val, val, val, 1.0))
 	return ImageTexture.create_from_image(img)
+
+
+static func _make_slide_disc_texture() -> ImageTexture:
+	const S := 64
+	var img := Image.create_empty(S, S, false, Image.FORMAT_RGBAF)
+	for y in S:
+		var v := (float(y) + 0.5) / float(S) * 2.0 - 1.0
+		for x in S:
+			var u := (float(x) + 0.5) / float(S) * 2.0 - 1.0
+			var r := sqrt(u * u + v * v)
+			# Broad gentle U-shaped bowl so slide trenches have sloped sidewalls, not boxy steps
+			var val := pow(1.0 - _smoothstep(0.12, 1.0, r), 1.35)
+			img.set_pixel(x, y, Color(val, val, val, 1.0))
+	return ImageTexture.create_from_image(img)
+
+
+static func _make_ring_wave_texture() -> ImageTexture:
+	const S := 64
+	var img := Image.create_empty(S, S, false, Image.FORMAT_RGBAF)
+	for y in S:
+		var v := (float(y) + 0.5) / float(S) * 2.0 - 1.0
+		for x in S:
+			var u := (float(x) + 0.5) / float(S) * 2.0 - 1.0
+			var r := sqrt(u * u + v * v)
+			# R = inner downward depression, G = displaced outer crest ring -> launches crisp circular ripples
+			var trough := 1.0 - _smoothstep(0.18, 0.55, r)
+			var crest := exp(-pow((r - 0.66) / 0.16, 2.0)) * (1.0 - _smoothstep(0.84, 1.0, r))
+			img.set_pixel(x, y, Color(trough, crest, 0.0, 1.0))
+	return ImageTexture.create_from_image(img)
+
+
+static func create_debug_trail_material() -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = "shader_type canvas_item;\nvoid fragment() {\n\tvec4 t = texture(TEXTURE, UV);\n\tCOLOR = vec4(t.r, t.g, max(t.a, t.b * 0.45), 1.0);\n}\n"
+	var mat := ShaderMaterial.new()
+	mat.shader = sh
+	return mat
 
 
 static func _smoothstep(e0: float, e1: float, x: float) -> float:
