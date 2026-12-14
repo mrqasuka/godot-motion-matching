@@ -8,9 +8,13 @@ class_name CharacterWeathering
 extends Node
 
 const SOLDIER_SHADER := preload("res://shaders/snow/soldier_weathering.gdshader")
+const CHARACTER_CLUMPS := preload("res://scripts/snow/character_clumps.gd")
+const SNOW_DIFF := "res://assets/snow_forest/textures/snow_02_diff_2k.jpg"
 const SNOW_NOR := "res://assets/snow_forest/textures/snow_02_nor_gl_2k.jpg"
+const SNOW_ROUGH := "res://assets/snow_forest/textures/snow_02_rough_2k.jpg"
+const MUD_DIFF := "res://assets/mud_meadow/textures/brown_mud_02_diff_2k.jpg"
 const MUD_NOR := "res://assets/mud_meadow/textures/brown_mud_02_nor_gl_2k.jpg"
-const FABRIC_NOR := "res://assets/alpine_outpost/textures/hessian_380_nor_gl_2k.jpg"
+const MUD_ROUGH := "res://assets/mud_meadow/textures/brown_mud_02_rough_2k.jpg"
 
 const ZONE_COUNT := 15
 enum Zone {
@@ -50,7 +54,7 @@ const ZONE_BONES: Array[Array] = [
 	["head", "neck_01", 0.115],
 ]
 
-# Static cache: original mesh key -> { "mesh": ArrayMesh, "albedo": Texture2D }
+# Static cache: original mesh key -> { "mesh": ArrayMesh }
 static var _annotated_cache := {}
 
 var surface_sampler: Callable
@@ -70,6 +74,7 @@ var _active_skeleton: Skeleton3D
 var _active_mesh_inst: MeshInstance3D
 var _active_skin_binds: Array[Basis] = []
 var _soldier_mat: ShaderMaterial
+var _clumps: CHARACTER_CLUMPS
 var _fallback_gear_mats: Array[ShaderMaterial] = []
 
 # Per-zone state arrays (16 elements to match GLSL uniform vec4[16])
@@ -86,10 +91,16 @@ func _ready() -> void:
 	player = get_parent() as Player
 	_weather.resize(16)
 	_contact_dir.resize(16)
+	_clumps = CHARACTER_CLUMPS.new()
 	reset_weathering()
 	_discover_components()
 	_bind_signals()
 	call_deferred("_sync_active_body", true)
+
+
+func _exit_tree() -> void:
+	if _clumps != null:
+		_clumps.unbind()
 
 
 func reset_weathering() -> void:
@@ -97,6 +108,8 @@ func reset_weathering() -> void:
 		_weather[i] = Vector4(0.0, 0.0, 0.0, 0.85)
 		_contact_dir[i] = Vector4(0.0, -1.0, 0.0, 0.0)
 	_ambient_snow_dust = 0.0
+	if _clumps != null:
+		_clumps.reset()
 	_push_shader_uniforms()
 
 
@@ -122,6 +135,7 @@ func get_zone_state(zone_idx: int) -> Vector4:
 
 
 func get_summary() -> Dictionary:
+	var cc := _clumps.get_active_counts() if _clumps != null else Vector2i.ZERO
 	return {
 		"foot_l": _weather[Zone.FOOT_L],
 		"foot_r": _weather[Zone.FOOT_R],
@@ -136,6 +150,8 @@ func get_summary() -> Dictionary:
 		"head_hood": _weather[Zone.HEAD_HOOD],
 		"ambient_snow_dust": _ambient_snow_dust,
 		"active_body": _bound_body_path,
+		"snow_clumps": cc.x,
+		"mud_clods": cc.y,
 	}
 
 
@@ -193,42 +209,52 @@ func _sync_active_body(force := false) -> void:
 		var bs := active_mod.find_child("Body", false, false) as Skeleton3D
 		if bs != null:
 			_active_skeleton = bs
-			_bind_soldier_materials(bs, active_path)
+			_bind_soldier_materials(bs, active_mod, active_path)
 			_push_shader_uniforms()
 			return
 
 	# Fallback: Manny is active
+	if _clumps != null:
+		_clumps.unbind()
 	_active_skeleton = ms
 	_active_mesh_inst = null
 	_active_skin_binds.clear()
 	_push_shader_uniforms()
 
 
-func _bind_soldier_materials(bs: Skeleton3D, body_path: String) -> void:
+func _bind_soldier_materials(bs: Skeleton3D, modifier: SkeletonModifier3D, body_path: String) -> void:
 	_active_mesh_inst = null
 	_active_skin_binds.clear()
 	var meshes := bs.find_children("*", "MeshInstance3D", true, false)
 	if meshes.is_empty():
 		return
 
-	# Ensure shader material exists
+	# Ensure crisp Option A material_overlay shader exists (never overrides soldier.glb's 4K base material)
 	if _soldier_mat == null:
 		_soldier_mat = ShaderMaterial.new()
 		_soldier_mat.shader = SOLDIER_SHADER
+		_soldier_mat.set_shader_parameter("splat_atlas", CHARACTER_CLUMPS.get_splat_atlas_texture())
+		if ResourceLoader.exists(MUD_DIFF):
+			_soldier_mat.set_shader_parameter("mud_albedo", load(MUD_DIFF))
 		if ResourceLoader.exists(MUD_NOR):
 			_soldier_mat.set_shader_parameter("mud_normal", load(MUD_NOR))
+		if ResourceLoader.exists(MUD_ROUGH):
+			_soldier_mat.set_shader_parameter("mud_rough", load(MUD_ROUGH))
+		if ResourceLoader.exists(SNOW_DIFF):
+			_soldier_mat.set_shader_parameter("snow_albedo", load(SNOW_DIFF))
 		if ResourceLoader.exists(SNOW_NOR):
 			_soldier_mat.set_shader_parameter("snow_normal", load(SNOW_NOR))
-		if ResourceLoader.exists(FABRIC_NOR):
-			_soldier_mat.set_shader_parameter("fabric_normal", load(FABRIC_NOR))
+		if ResourceLoader.exists(SNOW_ROUGH):
+			_soldier_mat.set_shader_parameter("snow_rough", load(SNOW_ROUGH))
 
 	for mi_node in meshes:
 		var mi := mi_node as MeshInstance3D
 		if mi == null or mi.mesh == null:
 			continue
-		if mi.material_override == _soldier_mat and _active_mesh_inst == null:
-			_active_mesh_inst = mi
-			_cache_skin_binds(bs, mi)
+		if mi.material_overlay == _soldier_mat:
+			if _active_mesh_inst == null:
+				_active_mesh_inst = mi
+				_cache_skin_binds(bs, mi)
 			continue
 		var cache_key := "%s::%s" % [body_path, mi.name]
 		var entry: Dictionary
@@ -241,13 +267,15 @@ func _bind_soldier_materials(bs: Skeleton3D, body_path: String) -> void:
 		if entry.is_empty():
 			continue
 		mi.mesh = entry["mesh"]
-		var albedo_tex: Texture2D = entry.get("albedo")
-		if albedo_tex != null:
-			_soldier_mat.set_shader_parameter("albedo_tex", albedo_tex)
-		mi.material_override = _soldier_mat
+		mi.material_override = null
+		mi.material_overlay = _soldier_mat
 		if _active_mesh_inst == null:
 			_active_mesh_inst = mi
 			_cache_skin_binds(bs, mi)
+
+	if _clumps != null and _active_mesh_inst != null:
+		var clump_key := "%s::%s" % [body_path, _active_mesh_inst.name]
+		_clumps.bind_to_body(bs, modifier, _active_mesh_inst, clump_key)
 
 
 func _cache_skin_binds(bs: Skeleton3D, mi: MeshInstance3D) -> void:
@@ -302,12 +330,13 @@ static func _build_annotated_mesh(mi: MeshInstance3D, bs: Skeleton3D) -> Diction
 	var orig := mi.mesh
 	if orig == null or orig.get_surface_count() == 0:
 		return {}
-	var surf_mat := orig.surface_get_material(0)
+	var surf_mat: Material = orig.surface_get_material(0)
 	if surf_mat == null:
 		surf_mat = mi.get_surface_override_material(0)
-	var albedo_tex: Texture2D = null
-	if surf_mat is StandardMaterial3D:
-		albedo_tex = (surf_mat as StandardMaterial3D).albedo_texture
+	if surf_mat is StandardMaterial3D and (surf_mat as StandardMaterial3D).vertex_color_use_as_albedo:
+		var clean_mat := (surf_mat as StandardMaterial3D).duplicate() as StandardMaterial3D
+		clean_mat.vertex_color_use_as_albedo = false
+		surf_mat = clean_mat
 
 	var arr := orig.surface_get_arrays(0)
 	var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
@@ -471,7 +500,9 @@ static func _build_annotated_mesh(mi: MeshInstance3D, bs: Skeleton3D) -> Diction
 
 	var new_mesh := ArrayMesh.new()
 	new_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr, [], {}, flags)
-	return {"mesh": new_mesh, "albedo": albedo_tex}
+	if surf_mat != null:
+		new_mesh.surface_set_material(0, surf_mat)
+	return {"mesh": new_mesh}
 
 
 # ------------------------------------------------------------------ per-tick gameplay & contact update
@@ -525,6 +556,8 @@ func after_animation(dt: float) -> void:
 	# 5. Drying, snow melting, capillary wicking, and kinematic shedding
 	_update_decay_and_shedding(dt, spd, accel_jerk, sheltered, in_air)
 	_was_in_air = in_air
+	if _clumps != null:
+		_clumps.update_simulation(dt, _weather, _contact_dir, _ambient_snow_dust, snow_particles, mud_particles)
 	_push_shader_uniforms()
 
 
@@ -583,13 +616,14 @@ func _accumulate_zone(zone_idx: int, snow_w: float, mud_w: float, water_depth: f
 
 	var in_water := water_depth > 0.002
 	if in_water:
-		# Water rapidly saturates cloth/boots, washes off snow, and rinses thick caked mud to a wet stain
-		wet = clampf(wet + intensity * 2.2, 0.0, 1.0)
-		snow = maxf(0.0, snow - intensity * 3.0)
-		if mud > 0.30 and water_depth > 0.012:
-			mud = move_toward(mud, 0.28, intensity * 0.65)
+		# Water rapidly saturates cloth/boots, washes off snow, and rinses thick caked mud clods to a damp silt stain
+		wet = clampf(wet + intensity * 2.4, 0.0, 1.0)
+		snow = maxf(0.0, snow - intensity * 3.4)
+		var rinse_target := 0.24 if water_depth < 0.014 else 0.16
+		if mud > rinse_target:
+			mud = move_toward(mud, rinse_target, intensity * 0.85)
 		else:
-			mud = clampf(mud + mud_w * intensity * 0.45, 0.0, 0.65)
+			mud = minf(rinse_target, mud + mud_w * intensity * 0.28)
 		moist = clampf(moist + intensity * 2.5, 0.0, 1.0)
 	else:
 		var slush := clampf(minf(snow_w, mud_w) * 2.0, 0.0, 1.0)

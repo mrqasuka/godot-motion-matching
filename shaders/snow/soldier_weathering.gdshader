@@ -1,17 +1,24 @@
 shader_type spatial;
+render_mode blend_mix, depth_draw_never, cull_back;
 
-// Dynamic multi-zone 3D clumpy mud, snow, and wet clearcoat shader for soldier.glb (4096x4096 basecolor atlas).
+// Crisp Option A material_overlay shader for soldier.glb.
+// Leaves soldier.glb's original 4096x4096 StandardMaterial3D 100% untouched on surface_0.
 // Uses bind-space vertex attributes baked once by CharacterWeathering:
 //   UV2.x   = zone_u (0..1 climb distance inside anatomical zone)
 //   UV2.y   = material_id / 4.0 (0=Boot, 0.25=Cloth Pants/Sleeves, 0.5=Waterproof Poncho, 0.75=Gloves, 1.0=Gear/Helmet)
 //   COLOR   = (zone_a / 15.0, zone_b / 15.0, blend_ab, outsole_or_contact_boost)
-//   CUSTOM0 = vec4(rest_pos.xyz, height_norm)   -> pose-locked 3D noise & 3D clump extrusion (zero swimming)
-//   CUSTOM1 = vec4(rest_normal.xyz, 0.0)        -> bind-space directional ragdoll/slide smear
+//   CUSTOM0 = vec4(rest_pos.xyz, height_norm)   -> pose-locked 3-axis bind-space triplanar
+//   CUSTOM1 = vec4(rest_normal.xyz, 0.0)        -> pose-locked bind-space normal & directional contact smear
 
-uniform sampler2D albedo_tex : source_color, hint_default_white, filter_linear_mipmap_anisotropic;
-uniform sampler2D mud_normal : hint_normal, filter_linear_mipmap_anisotropic;
-uniform sampler2D snow_normal : hint_normal, filter_linear_mipmap_anisotropic;
-uniform sampler2D fabric_normal : hint_normal, filter_linear_mipmap_anisotropic;
+uniform sampler2D splat_atlas : hint_default_black, filter_linear_mipmap_anisotropic, repeat_enable;
+
+uniform sampler2D mud_albedo : source_color, hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D mud_normal : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D mud_rough : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+
+uniform sampler2D snow_albedo : source_color, hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D snow_normal : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D snow_rough : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
 
 uniform vec4 zone_weather[16];
 uniform vec4 zone_contact_dir[16];
@@ -22,39 +29,36 @@ uniform float weather_intensity = 1.0;
 
 varying vec4 v_weather;
 varying vec4 v_cdir;
-varying vec4 v_pbr;      // x = base_rough, y = base_spec, z = absorbency, w = zone_u
+varying vec4 v_pbr;      // x = wet_rough, y = wet_spec, z = absorbency, w = zone_u
 varying vec4 v_mat_w;    // x = is_boot, y = is_poncho, z = is_gear, w = contact_boost
 varying vec3 v_rest_pos;
 varying vec3 v_rest_nrm;
 
-float hash31(vec3 p) {
-	p = fract(p * 0.1031);
-	p += dot(p, p.yzx + 33.33);
-	return fract((p.x + p.y) * p.z);
+vec4 tri_sample(sampler2D tex, vec2 uvx, vec2 uvy, vec2 uvz, vec3 w, float scale, vec2 off) {
+	vec4 sx = (w.x > 0.015) ? texture(tex, uvx * scale + off) : vec4(0.0);
+	vec4 sy = (w.y > 0.015) ? texture(tex, uvy * scale + off) : vec4(0.0);
+	vec4 sz = (w.z > 0.015) ? texture(tex, uvz * scale + off) : vec4(0.0);
+	return sx * w.x + sy * w.y + sz * w.z;
 }
 
-float noise3(vec3 x) {
-	vec3 i = floor(x);
-	vec3 f = fract(x);
-	f = f * f * (3.0 - 2.0 * f);
-	return mix(
-		mix(mix(hash31(i), hash31(i + vec3(1, 0, 0)), f.x),
-			mix(hash31(i + vec3(0, 1, 0)), hash31(i + vec3(1, 1, 0)), f.x), f.y),
-		mix(mix(hash31(i + vec3(0, 0, 1)), hash31(i + vec3(1, 0, 1)), f.x),
-			mix(hash31(i + vec3(0, 1, 1)), hash31(i + vec3(1, 1, 1)), f.x), f.y),
-		f.z);
-}
-
-float ridged3(vec3 x) {
-	return 1.0 - abs(noise3(x) * 2.0 - 1.0);
-}
-
-// Fast 3D lumpy snow/mud cake field (pose-locked in bind space)
-float clump_field3(vec3 rp) {
-	float a = noise3(rp * 22.0);
-	float b = noise3(rp * 48.0 + vec3(7.3, 2.1, 11.4));
-	float c = ridged3(rp * 32.0 + vec3(1.7, 9.2, 4.5));
-	return a * 0.48 + b * 0.30 + c * 0.22;
+vec3 tri_grad(sampler2D nrm_tex, vec2 uvx, vec2 uvy, vec2 uvz, vec3 w, float scale) {
+	vec3 g = vec3(0.0);
+	if (w.x > 0.02) {
+		vec3 tn = texture(nrm_tex, uvx * scale).rgb * 2.0 - 1.0;
+		float nz = max(tn.z, 0.25);
+		g += vec3(0.0, -tn.y / nz, -tn.x / nz) * w.x;
+	}
+	if (w.y > 0.02) {
+		vec3 tn = texture(nrm_tex, uvy * scale).rgb * 2.0 - 1.0;
+		float nz = max(tn.z, 0.25);
+		g += vec3(-tn.x / nz, 0.0, -tn.y / nz) * w.y;
+	}
+	if (w.z > 0.02) {
+		vec3 tn = texture(nrm_tex, uvz * scale).rgb * 2.0 - 1.0;
+		float nz = max(tn.z, 0.25);
+		g += vec3(-tn.x / nz, -tn.y / nz, 0.0) * w.z;
+	}
+	return g;
 }
 
 void vertex() {
@@ -69,77 +73,62 @@ void vertex() {
 	float zone_u = clamp(UV2.x, 0.0, 1.0);
 	float mat_id = floor(UV2.y * 4.0 + 0.5); // 0=Boot, 1=Cloth, 2=Poncho, 3=Glove, 4=Gear
 
-	float base_rough = 0.84;
-	float base_spec = 0.28;
+	float wet_rough = 0.44;
+	float wet_spec = 0.46;
 	float absorbency = 0.85;
 	float is_boot = 0.0;
 	float is_poncho = 0.0;
 	float is_gear = 0.0;
 
 	if (mat_id < 0.5) {
-		base_rough = mix(0.46, 0.72, contact_boost);
-		base_spec = mix(0.48, 0.34, contact_boost);
-		absorbency = 0.16;
+		wet_rough = mix(0.42, 0.56, contact_boost);
+		wet_spec = 0.38;
+		absorbency = 0.24;
 		is_boot = 1.0;
 	} else if (mat_id < 1.5) {
-		base_rough = 0.86;
-		base_spec = 0.22;
+		wet_rough = 0.56;
+		wet_spec = 0.30;
 		absorbency = 0.92;
 	} else if (mat_id < 2.5) {
-		base_rough = 0.48;
-		base_spec = 0.52;
-		absorbency = 0.14;
+		wet_rough = 0.34;
+		wet_spec = 0.44;
+		absorbency = 0.16;
 		is_poncho = 1.0;
 	} else if (mat_id < 3.5) {
-		base_rough = mix(0.72, 0.48, contact_boost);
-		base_spec = 0.38;
+		wet_rough = 0.46;
+		wet_spec = 0.36;
 		absorbency = 0.58;
 	} else {
-		base_rough = 0.74;
-		base_spec = 0.32;
+		wet_rough = 0.50;
+		wet_spec = 0.34;
 		absorbency = 0.42;
 		is_gear = 1.0;
 	}
 
-	vec3 rp = CUSTOM0.xyz;
-	vec3 rn = normalize(length(CUSTOM1.xyz) > 0.001 ? CUSTOM1.xyz : NORMAL);
-
-	// Real 3D physical clump extrusion strictly on boots & lower cuffs (never pokes poncho flaps!)
-	float snow_v = clamp(w_v.y, 0.0, 1.0);
-	float mud_v = clamp(w_v.x, 0.0, 1.0);
-	if ((snow_v > 0.08 || mud_v > 0.12) && (is_boot > 0.5 || (is_poncho < 0.5 && zone_u < 0.38))) {
-		float cf = clump_field3(rp);
-		float snow_reach_v = snow_v * mix(0.70, 0.72, is_boot) + contact_boost * snow_v * 0.30;
-		float snow_zone_v = (1.0 - smoothstep(snow_reach_v - 0.14, snow_reach_v + 0.10, zone_u + (cf - 0.5) * 0.36)) * smoothstep(0.08, 0.30, snow_v);
-		float snow_cake_v = snow_zone_v * smoothstep(0.42, 0.78, cf) * (0.45 + 0.55 * max(contact_boost, max(rn.y, 0.0)));
-
-		float mud_reach_v = mud_v * 0.65 + contact_boost * mud_v * 0.25;
-		float mud_zone_v = (1.0 - smoothstep(mud_reach_v - 0.12, mud_reach_v + 0.10, zone_u + (cf - 0.5) * 0.34)) * smoothstep(0.15, 0.45, mud_v);
-		float mud_cake_v = mud_zone_v * smoothstep(0.50, 0.82, cf);
-
-		float extrude = snow_cake_v * 0.0052 + mud_cake_v * 0.0014;
-		VERTEX += NORMAL * extrude;
-	}
-
 	v_weather = w_v;
 	v_cdir = cd_v;
-	v_pbr = vec4(base_rough, base_spec, absorbency, zone_u);
+	v_pbr = vec4(wet_rough, wet_spec, absorbency, zone_u);
 	v_mat_w = vec4(is_boot, is_poncho, is_gear, contact_boost);
-	v_rest_pos = rp;
-	v_rest_nrm = rn;
+	v_rest_pos = CUSTOM0.xyz;
+	v_rest_nrm = normalize(length(CUSTOM1.xyz) > 0.001 ? CUSTOM1.xyz : NORMAL);
 }
 
 void fragment() {
-	vec3 world_n = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
-	vec3 base_col = texture(albedo_tex, UV).rgb;
-
 	float mud_mass = clamp(v_weather.x, 0.0, 1.0);
 	float snow_mass = clamp(v_weather.y, 0.0, 1.0);
 	float wetness = clamp(max(v_weather.z, global_dampness), 0.0, 1.0);
 	float mud_moist = clamp(v_weather.w, 0.0, 1.0);
 
-	float base_rough = v_pbr.x;
-	float base_spec = v_pbr.y;
+	if (mud_mass < 0.008 && snow_mass < 0.008 && wetness < 0.008 && ambient_snow_dust < 0.008) {
+		discard;
+	}
+
+	vec3 world_n = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	vec3 rn = normalize(v_rest_nrm);
+	vec3 p_m = v_rest_pos * 1.91;
+
+	float wet_rough = v_pbr.x;
+	float wet_spec = v_pbr.y;
 	float absorbency = v_pbr.z;
 	float zone_u = clamp(v_pbr.w, 0.0, 1.0);
 
@@ -148,121 +137,145 @@ void fragment() {
 	float is_gear = v_mat_w.z;
 	float contact_boost = v_mat_w.w;
 
-	// Pose-locked bind-space multi-scale clumping & discrete splatter droplets
-	vec3 rp = v_rest_pos;
-	vec3 rn = normalize(v_rest_nrm);
-	float n_macro = noise3(rp * 16.0);
-	float n_med = noise3(rp * 42.0 + vec3(5.3, 1.9, 8.7));
-	float n_fine = noise3(rp * 94.0 + vec3(13.1, 29.4, 7.2));
-	float cf = clump_field3(rp);
-	float clod_n = n_macro * 0.46 + n_med * 0.34 + n_fine * 0.20;
+	// True 3-axis bind-space triplanar weights & meter-scaled planes (vertical Y stays vertical on front/back & sides!)
+	vec3 an = abs(rn);
+	vec3 tri_w = pow(max(an, vec3(0.0001)), vec3(4.5));
+	tri_w /= (tri_w.x + tri_w.y + tri_w.z);
 
-	// Discrete high-contrast mud/slush splatter flecks spraying upward onto shins & knee pads
-	float splat_a = noise3(vec3(rp.x * 62.0, rp.y * 26.0, rp.z * 62.0) + vec3(2.4, 7.1, 4.8));
-	float splat_b = ridged3(rp * 84.0 + vec3(4.1, 1.3, 7.9));
-	float splat_specks = smoothstep(0.68, 0.84, splat_a * 0.62 + splat_b * 0.38);
+	vec2 uv_x = vec2(p_m.z, p_m.y);
+	vec2 uv_y = vec2(p_m.x, p_m.z);
+	vec2 uv_z = vec2(p_m.x, p_m.y);
+
+	// 1024x1024 crisp splatter-droplet & frost-crystal atlas (R=droplets/streaks, G=mud flakes/clods, B=frost crystals, A=weave breakup)
+	vec4 atl_a = tri_sample(splat_atlas, uv_x, uv_y, uv_z, tri_w, 2.25, vec2(0.0));
+	vec4 atl_b = tri_sample(splat_atlas, uv_x, uv_y, uv_z, tri_w, 3.85, vec2(0.37, 0.61));
+
+	float splat_drops = max(atl_a.r, atl_b.r * 0.90);
+	float mud_clods = max(atl_a.g * 0.85, atl_b.g * 0.72);
+	float frost_crust = max(atl_a.b * 0.78, atl_b.b * 0.88);
+	float weave_break = atl_a.a * 0.58 + atl_b.a * 0.42;
 
 	// Directional contact smear (crouch-slides & ragdoll/Euphoria limb contacts)
 	float dir_str = clamp(v_cdir.w, 0.0, 1.0);
 	vec3 cdir_n = length(v_cdir.xyz) > 0.01 ? normalize(v_cdir.xyz) : vec3(0.0, -1.0, 0.0);
-	float dir_align = smoothstep(-0.06, 0.68, dot(rn, cdir_n));
-	float dir_patch = dir_align * dir_str * smoothstep(0.28, 0.66, cf);
+	float dir_align = smoothstep(-0.08, 0.62, dot(rn, cdir_n));
+	float dir_patch = dir_align * dir_str;
 
-	// 1) Wetness coverage (climbs higher via capillary wicking on porous cloth + damp melt-ring around snow)
-	float wet_reach = wetness * (1.08 + 0.24 * absorbency) + contact_boost * wetness * 0.24;
-	float wet_climb = 1.0 - smoothstep(wet_reach - 0.20, wet_reach + 0.16, zone_u + (n_macro - 0.5) * 0.26);
-	float wet_mask = clamp(max(wet_climb * smoothstep(0.02, 0.18, wetness), dir_patch * wetness * 1.15), 0.0, 1.0);
-	float drip_n = noise3(vec3(rp.x * 46.0, rp.y * 12.0, rp.z * 46.0));
-	float poncho_bead = is_poncho * smoothstep(0.42, 0.78, drip_n) * wet_mask;
+	// 1) Razor-sharp mud caking + discrete upward calf/knee splatter droplets
+	float mud_mask = 0.0;
+	if (mud_mass > 0.008) {
+		float mud_reach = mud_mass * mix(0.88, 0.54, is_gear) + contact_boost * mud_mass * 0.30;
+		float mud_cake_zone = (1.0 - smoothstep(mud_reach - 0.14, mud_reach + 0.09, zone_u + (weave_break - 0.5) * 0.14)) * smoothstep(0.04, 0.22, mud_mass);
+		float cake_val = mud_clods * (0.44 + 0.62 * mud_cake_zone) + contact_boost * mud_cake_zone * 0.36;
+		float mud_cake_mask = smoothstep(0.49, 0.55, cake_val) * smoothstep(0.04, 0.18, mud_mass);
 
-	// 2) Chunky glossy mud caking + crisp upward splatter flecks (preserves boot/fabric detail between clods!)
-	float mud_reach = mud_mass * mix(0.88, 0.52, is_gear) + contact_boost * mud_mass * 0.28;
-	float mud_zone = (1.0 - smoothstep(mud_reach - 0.14, mud_reach + 0.12, zone_u + (cf - 0.48) * 0.38)) * smoothstep(0.04, 0.22, mud_mass);
-	// Thick glossy slurry sticks heavily on outsole/lower welt & forms crisp organic clumps higher up
-	float mud_clump_edge = smoothstep(0.28, 0.64, cf * 0.80 + contact_boost * 0.35 + (1.0 - zone_u) * 0.22);
-	float mud_splatter = splat_specks * (1.0 - smoothstep(mud_reach * 0.55, mud_reach + 0.44, zone_u)) * smoothstep(0.10, 0.50, mud_mass) * 0.90;
-	float mud_dir = dir_patch * smoothstep(0.06, 0.30, mud_mass) * (0.68 + 0.32 * n_med);
-	float mud_raw = clamp(max(max(mud_zone * mud_clump_edge, mud_splatter), mud_dir), 0.0, 1.0);
-	// Slick waterproof poncho sheds thick clay cake (leaves subtle wet mud streaks instead)
-	mud_raw *= mix(1.0, 0.45, is_poncho);
-	// Keep mottled earth texture breaking through so knee rivets, seams & fabric folds never turn into smooth brown plastic
-	float mud_grain = 0.72 + 0.36 * n_med + 0.20 * (n_fine - 0.5);
-	float mud_mask = smoothstep(0.28, 0.72, mud_raw * mud_grain) * mix(0.84, 0.94, contact_boost);
+		// Discrete mud splatter droplets & vertical streaks climbing shins, knees, thighs & lower hem
+		float splat_reach = mud_reach * 1.15 + 0.26;
+		float splat_zone = (1.0 - smoothstep(mud_reach * 0.45, splat_reach, zone_u)) * smoothstep(0.06, 0.38, mud_mass);
+		float splat_val = splat_drops * (0.52 + 0.64 * splat_zone);
+		float mud_splat_mask = smoothstep(0.44, 0.51, splat_val) * smoothstep(0.06, 0.30, mud_mass);
 
-	// 3) Crisp chunky 3D-extruded clinging snow cakes (with dark wet melt-halo on boot leather/cloth!)
-	float boot_snow_reach = snow_mass * 0.72 + contact_boost * snow_mass * 0.38;
-	float cloth_snow_reach = snow_mass * 0.78 + contact_boost * snow_mass * 0.24;
-	float snow_reach = mix(cloth_snow_reach, boot_snow_reach, is_boot);
+		float mud_dir_mask = smoothstep(0.36, 0.44, mud_clods * (0.50 + 0.62 * dir_patch)) * dir_patch * smoothstep(0.04, 0.22, mud_mass);
 
-	float snow_zone = (1.0 - smoothstep(snow_reach - 0.14, snow_reach + 0.12, zone_u + (cf - 0.48) * 0.42)) * smoothstep(0.04, 0.22, snow_mass);
-	// Sharp lumpy snow chunks clinging to welt, heel, toe creases & upward ledges — dark wet leather exposed between chunks!
-	float ledge_hold = clamp(0.26 + contact_boost * 0.66 + max(rn.y, 0.0) * 0.42 + (1.0 - zone_u) * 0.28, 0.0, 1.0);
-	float snow_chunks = smoothstep(0.36, 0.68, cf * 0.88 + n_fine * 0.18) * ledge_hold;
-	float snow_dir = dir_patch * smoothstep(0.06, 0.28, snow_mass) * smoothstep(0.32, 0.66, cf);
-	float snow_contact = clamp(max(snow_zone * (0.20 + 1.05 * snow_chunks), snow_dir * 0.95), 0.0, 1.0);
+		mud_cake_mask *= mix(1.0, 0.35, is_poncho);
+		mud_mask = clamp(max(max(mud_cake_mask, mud_splat_mask), mud_dir_mask), 0.0, 1.0);
+	}
 
-	// Ambient falling snowfall dusting on upward-facing helmet/shoulders/hood/backpack
-	float up_dust = smoothstep(0.54, 0.88, world_n.y + (n_macro - 0.48) * 0.26)
-		* smoothstep(0.38, 0.70, rp.y)
-		* smoothstep(0.34, 0.70, cf)
-		* ambient_snow_dust;
-	float snow_raw = clamp(max(snow_contact, up_dust), 0.0, 1.0) * (1.0 - mud_mask * 0.78);
-	// Crisp clumped snow edge (not soft airbrushed fog)
-	float snow_mask = smoothstep(0.30, 0.62, snow_raw) * mix(0.90, 0.96, contact_boost);
-	// Dark damp melt-halo right around clinging snow crusts
-	float snow_melt_halo = smoothstep(0.14, 0.34, snow_raw) * (1.0 - snow_mask);
-	wet_mask = clamp(max(wet_mask, snow_melt_halo * 0.75), 0.0, 1.0);
+	// 2) Crisp granular frost crystals & packed snow crust ridges (complementing 3D physical SnowClumps)
+	float snow_mask = 0.0;
+	float snow_halo = 0.0;
+	if (snow_mass > 0.008 || ambient_snow_dust > 0.008) {
+		float snow_reach = snow_mass * mix(0.76, 0.78, is_boot) + contact_boost * snow_mass * 0.34;
+		float snow_zone = (1.0 - smoothstep(snow_reach - 0.13, snow_reach + 0.09, zone_u + (weave_break - 0.5) * 0.14)) * smoothstep(0.04, 0.20, snow_mass);
+		float ledge_hold = clamp(0.32 + contact_boost * 0.58 + max(rn.y, 0.0) * 0.44 + (1.0 - zone_u) * 0.24, 0.0, 1.0);
+		// Combine granular frost crystals with crisp packed crust patches along boot toe/welt/heel & cuff ridges
+		float pack_patch = max(frost_crust, mud_clods * (is_boot * 0.86 + (1.0 - zone_u) * 0.48));
+		float frost_val = pack_patch * (0.36 + 0.70 * snow_zone * ledge_hold) + contact_boost * snow_zone * 0.22;
+		float snow_contact_mask = smoothstep(0.43, 0.49, frost_val) * smoothstep(0.04, 0.18, snow_mass);
 
-	// ---- PBR Shading Composition ----
-	// Deep realistic wetness darkening on porous ripstop vs sleek oiled sheen on boots/poncho
-	vec3 wet_col = mix(base_col, pow(max(base_col, vec3(0.001)), vec3(1.34)) * 0.46, wet_mask * absorbency);
-	// Slightly darken wet leather too so contrast against bright white snow chunks pops like hero_intro_04!
-	wet_col = mix(wet_col, wet_col * 0.68, wet_mask * is_boot);
-	float out_rough = mix(base_rough, mix(0.14, 0.36, absorbency), wet_mask);
-	out_rough = mix(out_rough, 0.08, poncho_bead * 0.65);
-	float out_spec = mix(base_spec, 0.66, wet_mask);
+		float snow_dir_mask = smoothstep(0.36, 0.43, pack_patch * (0.52 + 0.58 * dir_patch)) * dir_patch * smoothstep(0.04, 0.22, snow_mass);
 
-	// Rich gritty earthy wet alpine soil -> matte dried silt crust (NEVER smooth shiny plastic!)
-	float grit = 0.76 + 0.32 * n_macro + 0.26 * (n_med - 0.5) + 0.16 * (n_fine - 0.5);
-	vec3 wet_mud_col = vec3(0.052, 0.036, 0.022) * grit;
-	vec3 dry_mud_col = vec3(0.180, 0.142, 0.098) * grit;
-	vec3 mud_col = mix(dry_mud_col, wet_mud_col, mud_moist);
-	float mud_rough = clamp(mix(0.88, 0.38, mud_moist) + (0.5 - n_med) * 0.14, 0.28, 0.94);
-	float mud_spec = mix(0.24, 0.50, mud_moist);
+		float up_dust = smoothstep(0.52, 0.84, world_n.y + (weave_break - 0.5) * 0.16)
+			* smoothstep(0.72, 1.28, p_m.y)
+			* smoothstep(0.36, 0.44, frost_crust)
+			* clamp(ambient_snow_dust * 1.45, 0.0, 1.0);
 
-	vec3 col = mix(wet_col, mud_col, mud_mask);
-	out_rough = mix(out_rough, mud_rough, mud_mask);
-	out_spec = mix(out_spec, mud_spec, mud_mask);
+		snow_mask = clamp(max(max(snow_contact_mask, snow_dir_mask), up_dust), 0.0, 1.0) * (1.0 - mud_mask * 0.82);
+		snow_halo = smoothstep(0.24, 0.42, frost_val) * (1.0 - snow_mask) * 0.72;
+	}
 
-	// Crisp chunky sunlit snow with cool ambient recess tint
-	vec3 snow_col = mix(vec3(0.76, 0.82, 0.90), vec3(0.95, 0.97, 1.0), smoothstep(0.32, 0.78, cf));
-	col = mix(col, snow_col, snow_mask);
-	out_rough = mix(out_rough, 0.78, snow_mask);
-	out_spec = mix(out_spec, 0.42, snow_mask);
+	// 3) Clean wetness darkening (preserves 4K camo/stitches/laces crisply, zero chrome glare)
+	float wet_reach = wetness * (1.05 + 0.22 * absorbency) + contact_boost * wetness * 0.22;
+	float wet_climb = 1.0 - smoothstep(wet_reach - 0.14, wet_reach + 0.10, zone_u + (weave_break - 0.5) * 0.18);
+	float wet_mask = clamp(max(max(wet_climb * smoothstep(0.02, 0.16, wetness), dir_patch * wetness * 1.1), snow_halo), 0.0, 1.0);
 
-	// Gritty pose-locked micro-bump on mud & snow (gives authentic earthy soil relief!)
-	vec2 n_uv = vec2(rp.x + rp.z, rp.y) * 2.4;
-	vec3 f_nrm = texture(fabric_normal, n_uv * 1.8).rgb;
-	vec3 m_nrm = texture(mud_normal, n_uv * 1.45).rgb;
-	vec3 s_nrm = texture(snow_normal, n_uv * 1.35).rgb;
-	vec3 comb_nrm = mix(f_nrm, m_nrm, mud_mask);
-	comb_nrm = mix(comb_nrm, s_nrm, snow_mask);
+	float wet_darken = wet_mask * mix(mix(0.48, 0.16, is_poncho), 0.44, is_boot);
+	float solid_cover = clamp(max(mud_mask, snow_mask), 0.0, 1.0);
+	float out_alpha = clamp(max(wet_darken, solid_cover * 0.98), 0.0, 1.0);
+	if (out_alpha < 0.008) {
+		discard;
+	}
 
-	// Subtle physically-based damp clearcoat sheen (never mirror car-paint lacquer!)
-	float wet_clearcoat = clamp(
-		max(mud_mask * mud_moist * 0.34,
-		max(poncho_bead * 0.42,
-			wet_mask * (1.0 - absorbency * 0.72) * 0.32)) * (1.0 - snow_mask),
-		0.0, 0.45);
-	float cc_rough = mix(0.28, 0.16, clamp(mud_moist * mud_mask + poncho_bead, 0.0, 1.0));
+	// ---- Scanned 2K Triplanar PBR Sampling (conditional by active masks) ----
+	vec3 mud_col = vec3(0.08, 0.06, 0.04);
+	float mud_r = 0.52;
+	vec3 grad_bind = vec3(0.0);
+	float bump_str = 0.0;
 
-	ALBEDO = col;
-	ROUGHNESS = clamp(out_rough, 0.14, 0.96);
-	SPECULAR = clamp(out_spec, 0.18, 0.68);
-	CLEARCOAT = wet_clearcoat;
-	CLEARCOAT_ROUGHNESS = cc_rough;
+	if (mud_mask > 0.01) {
+		float m_scale = 2.65;
+		vec3 mud_tex = tri_sample(mud_albedo, uv_x, uv_y, uv_z, tri_w, m_scale, vec2(0.0)).rgb * vec3(1.10, 0.80, 0.55);
+		float mud_rough_s = tri_sample(mud_rough, uv_x, uv_y, uv_z, tri_w, m_scale, vec2(0.0)).r;
+		mud_col = mud_tex * mix(0.96, 0.42, mud_moist);
+		mud_r = mix(clamp(mix(0.84, mud_rough_s, 0.65), 0.68, 0.95), clamp(mix(0.28, mud_rough_s * 0.55, 0.45), 0.24, 0.48), mud_moist);
+		grad_bind += tri_grad(mud_normal, uv_x, uv_y, uv_z, tri_w, m_scale) * mud_mask;
+		bump_str = max(bump_str, mud_mask * 0.72);
+	}
+
+	vec3 snow_col = vec3(0.92, 0.95, 0.99);
+	float snow_r = 0.80;
+	if (snow_mask > 0.01) {
+		float s_scale = 2.90;
+		vec3 snow_tex = tri_sample(snow_albedo, uv_x, uv_y, uv_z, tri_w, s_scale, vec2(0.0)).rgb;
+		float snow_rough_s = tri_sample(snow_rough, uv_x, uv_y, uv_z, tri_w, s_scale, vec2(0.0)).r;
+		float s_grain = smoothstep(0.28, 0.85, dot(snow_tex, vec3(0.3333)));
+		snow_col = mix(vec3(0.79, 0.85, 0.93), vec3(0.96, 0.98, 1.0), 0.35 + 0.65 * s_grain);
+		snow_r = clamp(mix(0.74, 0.88, snow_rough_s), 0.68, 0.92);
+		grad_bind += tri_grad(snow_normal, uv_x, uv_y, uv_z, tri_w, s_scale) * snow_mask;
+		bump_str = max(bump_str, snow_mask * 0.65);
+	}
+
+	// Tangentless Mikkelsen surface-gradient bump mapping in view space (immune to UV0 seam rotation!)
+	if (bump_str > 0.02) {
+		vec3 surf_grad = grad_bind - rn * dot(rn, grad_bind);
+		vec3 v_n = normalize(NORMAL);
+		vec3 v_dx = dFdx(VERTEX);
+		vec3 v_dy = dFdy(VERTEX);
+		vec3 r1 = cross(v_dy, v_n);
+		vec3 r2 = cross(v_n, v_dx);
+		float det = dot(v_dx, r1);
+		if (abs(det) > 1e-8) {
+			float d_bs_x = dot(surf_grad, dFdx(p_m));
+			float d_bs_y = dot(surf_grad, dFdy(p_m));
+			NORMAL = normalize(abs(det) * v_n - sign(det) * (d_bs_x * r1 + d_bs_y * r2) * bump_str);
+		}
+	}
+
+	// Blend solid mud/frost with damp darkening tint cleanly
+	float ms_sum = mud_mask + snow_mask;
+	vec3 solid_col = (ms_sum > 0.001) ? mix(mud_col, snow_col, snow_mask / ms_sum) : vec3(0.015);
+	float solid_r = (ms_sum > 0.001) ? mix(mud_r, snow_r, snow_mask / ms_sum) : wet_rough;
+	float solid_spec = (ms_sum > 0.001) ? mix(mix(0.24, 0.46, mud_moist), 0.42, snow_mask / ms_sum) : wet_spec;
+
+	vec3 wet_tint_col = vec3(0.012, 0.014, 0.017);
+	float solid_w = clamp(solid_cover / max(out_alpha, 0.001), 0.0, 1.0);
+
+	ALBEDO = mix(wet_tint_col, solid_col, solid_w);
+	ROUGHNESS = clamp(mix(wet_rough, solid_r, solid_w), 0.22, 0.95);
+	SPECULAR = clamp(mix(wet_spec, solid_spec, solid_w), 0.20, 0.54);
+	CLEARCOAT = clamp(max(mud_mask * mud_moist * 0.16, is_poncho * wet_mask * 0.14) * (1.0 - snow_mask), 0.0, 0.20);
+	CLEARCOAT_ROUGHNESS = 0.28;
 	METALLIC = 0.0;
-	NORMAL_MAP = comb_nrm;
-	NORMAL_MAP_DEPTH = mix(mix(0.05, 0.56, mud_mask), 0.54, snow_mask);
-	SSS_STRENGTH = 0.28 * snow_mask;
+	SSS_STRENGTH = 0.24 * snow_mask;
+	ALPHA = out_alpha;
 }
